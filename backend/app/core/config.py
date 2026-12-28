@@ -122,6 +122,32 @@ class Settings(BaseSettings):
     # Ollama
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_timeout_seconds: float = Field(default=3.0, gt=0.0, le=30.0)
+    ollama_embed_model: str = "nomic-embed-text"
+    ollama_chat_model: str = "qwen2.5:1.5b"
+    ollama_embed_dimension: int = Field(default=768, ge=1, le=4096)
+    ollama_rag_timeout_seconds: float = Field(default=60.0, gt=0.0, le=300.0)
+
+    # Document storage & ingestion limits
+    document_storage_dir: str = "../data/uploads"
+    document_max_upload_bytes: int = Field(default=10 * 1024 * 1024, ge=1024, le=100 * 1024 * 1024)
+    document_max_pdf_pages: int = Field(default=200, ge=1, le=2000)
+    document_max_docx_uncompressed_bytes: int = Field(
+        default=50 * 1024 * 1024, ge=65_536, le=500 * 1024 * 1024
+    )
+    document_max_extracted_chars: int = Field(default=500_000, ge=1000, le=10_000_000)
+
+    # Chunking & RAG retrieval settings
+    chunk_size_chars: int = Field(default=1000, ge=100, le=8000)
+    chunk_overlap_chars: int = Field(default=150, ge=0, le=2000)
+    document_max_chunks: int = Field(default=2000, ge=1, le=50_000)
+    rag_top_k_default: int = Field(default=5, ge=1, le=20)
+    rag_top_k_max: int = Field(default=10, ge=1, le=50)
+    rag_max_context_chars: int = Field(default=8000, ge=500, le=100_000)
+
+    # Background ingestion worker settings (PostgreSQL-backed queue)
+    worker_poll_interval_seconds: float = Field(default=1.5, gt=0.05, le=60.0)
+    worker_lease_seconds: int = Field(default=300, ge=10, le=3600)
+    worker_max_attempts: int = Field(default=3, ge=1, le=10)
 
     @field_validator("ollama_base_url")
     @classmethod
@@ -154,6 +180,14 @@ class Settings(BaseSettings):
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("JWT issuer and audience must be non-empty.")
+        return cleaned
+
+    @field_validator("ollama_embed_model", "ollama_chat_model", "document_storage_dir")
+    @classmethod
+    def require_non_empty_setting(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Model names and document storage directory must be non-empty.")
         return cleaned
 
     @field_validator("trusted_proxies")
@@ -194,6 +228,22 @@ class Settings(BaseSettings):
             raise ValueError(
                 "NEXUS_REFRESH_TOKEN_FAMILY_MAX_DAYS must be greater than or equal to "
                 "NEXUS_REFRESH_TOKEN_EXPIRE_DAYS."
+            )
+
+        if self.chunk_overlap_chars >= self.chunk_size_chars:
+            raise ValueError(
+                "NEXUS_CHUNK_OVERLAP_CHARS must be strictly less than NEXUS_CHUNK_SIZE_CHARS."
+            )
+
+        if self.rag_top_k_default > self.rag_top_k_max:
+            raise ValueError(
+                "NEXUS_RAG_TOP_K_DEFAULT must be less than or equal to NEXUS_RAG_TOP_K_MAX."
+            )
+
+        if self.document_max_docx_uncompressed_bytes < self.document_max_upload_bytes:
+            raise ValueError(
+                "NEXUS_DOCUMENT_MAX_DOCX_UNCOMPRESSED_BYTES must be greater than or equal to "
+                "NEXUS_DOCUMENT_MAX_UPLOAD_BYTES."
             )
 
         if self.environment in ("production", "staging"):

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
 from app.core.config import Settings
 from app.db.base import Base
@@ -52,6 +52,9 @@ def client(test_settings: Settings) -> Iterator[TestClient]:
     app = create_app(settings=test_settings)
     engine: Engine | None = app.state.db_engine
     assert engine is not None
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     with TestClient(app, raise_server_exceptions=False) as test_client:
