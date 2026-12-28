@@ -1,4 +1,4 @@
-"""Tests for GET /api/v1/health."""
+"""Tests for GET /api/v1/health and GET /api/v1/health/db."""
 
 import httpx
 from fastapi.testclient import TestClient
@@ -16,11 +16,21 @@ def test_health_endpoint_returns_service_metadata(client: TestClient) -> None:
     data = response.json()
     assert data["status"] == "ok"
     assert data["app_name"] == "Nexus AI"
-    assert data["version"] == "0.1.0-test"
+    assert data["version"] == "0.2.0-test"
     assert data["environment"] == "test"
     assert data["uptime_seconds"] >= 0.0
     assert isinstance(data["timestamp"], str)
     assert isinstance(data["python_version"], str)
+
+
+def test_database_health_endpoint_reports_connected(client: TestClient) -> None:
+    response = client.get("/api/v1/health/db")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["reachable"] is True
+    assert data["status"] == "connected"
+    assert data["dialect"] in ("sqlite", "postgresql")
+    assert data["latency_ms"] is not None
 
 
 def test_health_endpoint_independent_of_ollama_outage(test_settings: Settings) -> None:

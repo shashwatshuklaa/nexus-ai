@@ -65,7 +65,7 @@ class OllamaService:
         self._transport = transport
 
     async def check_status(self) -> OllamaStatusResponse:
-        """Query Ollama `/api/tags` without loading any model into memory."""
+        """Query Ollama `/api/tags` without exposing internal URLs or raw exceptions."""
         url = f"{self.base_url}/api/tags"
         started = time.perf_counter()
 
@@ -80,59 +80,67 @@ class OllamaService:
                 models = _parse_models(response.json())
         except httpx.TimeoutException:
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            logger.warning("Ollama connectivity check timed out", extra={"url": url})
+            logger.warning(
+                "Ollama connectivity check timed out",
+                extra={"timeout_seconds": self.timeout_seconds, "latency_ms": latency_ms},
+            )
             return OllamaStatusResponse(
                 reachable=False,
                 status="unavailable",
-                base_url=self.base_url,
+                error_code="ollama_timeout",
                 latency_ms=latency_ms,
-                detail=f"Timed out after {self.timeout_seconds}s connecting to Ollama.",
+                detail="AI runtime health check timed out.",
             )
         except httpx.ConnectError:
-            logger.info("Ollama server is not reachable", extra={"url": url})
+            logger.info("Ollama server is not reachable")
             return OllamaStatusResponse(
                 reachable=False,
                 status="unavailable",
-                base_url=self.base_url,
-                detail="Unable to connect to local Ollama server.",
+                error_code="ollama_unreachable",
+                detail="Unable to connect to the AI runtime.",
             )
         except httpx.HTTPStatusError as exc:
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
             status_code = exc.response.status_code
             logger.warning(
                 "Ollama returned non-success status",
-                extra={"url": url, "status_code": status_code},
+                extra={"status_code": status_code, "latency_ms": latency_ms},
             )
             return OllamaStatusResponse(
                 reachable=True,
                 status="error",
-                base_url=self.base_url,
+                error_code="ollama_http_error",
                 latency_ms=latency_ms,
-                detail=f"Ollama returned HTTP {status_code}.",
+                detail="AI runtime returned an unexpected error status.",
             )
         except httpx.RequestError as exc:
-            logger.warning("Ollama request failed", extra={"url": url, "error": str(exc)})
+            logger.warning(
+                "Ollama request failed",
+                extra={"error_type": type(exc).__name__},
+            )
             return OllamaStatusResponse(
                 reachable=False,
                 status="unavailable",
-                base_url=self.base_url,
-                detail="Network error while contacting Ollama.",
+                error_code="ollama_network_error",
+                detail="Network error while contacting the AI runtime.",
             )
         except ValueError as exc:
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-            logger.warning("Ollama returned invalid JSON payload", extra={"url": url})
+            logger.warning(
+                "Ollama returned invalid JSON payload",
+                extra={"error_type": type(exc).__name__, "latency_ms": latency_ms},
+            )
             return OllamaStatusResponse(
                 reachable=True,
                 status="error",
-                base_url=self.base_url,
+                error_code="ollama_invalid_response",
                 latency_ms=latency_ms,
-                detail=f"Invalid response payload from Ollama: {exc}",
+                detail="AI runtime returned an invalid response payload.",
             )
 
         return OllamaStatusResponse(
             reachable=True,
             status="connected",
-            base_url=self.base_url,
             model_count=len(models),
             models=models,
             latency_ms=latency_ms,

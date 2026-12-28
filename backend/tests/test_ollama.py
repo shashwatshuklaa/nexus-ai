@@ -70,7 +70,10 @@ def test_ollama_timeout_returns_unavailable(test_settings: Settings) -> None:
     data = response.json()
     assert data["reachable"] is False
     assert data["status"] == "unavailable"
-    assert "Timed out" in data["detail"]
+    assert data["error_code"] == "ollama_timeout"
+    assert "base_url" not in data
+    assert "127.0.0.1" not in response.text
+    assert "timed out" in data["detail"].lower()
 
 
 def test_ollama_http_error_returns_error_status(test_settings: Settings) -> None:
@@ -84,7 +87,9 @@ def test_ollama_http_error_returns_error_status(test_settings: Settings) -> None
     data = response.json()
     assert data["reachable"] is True
     assert data["status"] == "error"
-    assert "503" in data["detail"]
+    assert data["error_code"] == "ollama_http_error"
+    assert "base_url" not in data
+    assert "503" not in data["detail"]
 
 
 def test_ollama_invalid_json_returns_error_status(test_settings: Settings) -> None:
@@ -98,4 +103,7 @@ def test_ollama_invalid_json_returns_error_status(test_settings: Settings) -> No
     data = response.json()
     assert data["reachable"] is True
     assert data["status"] == "error"
-    assert "Invalid response payload" in data["detail"]
+    assert data["error_code"] == "ollama_invalid_response"
+    assert "base_url" not in data
+    assert "Expecting value" not in data["detail"]
+    assert "invalid response payload" in data["detail"].lower()

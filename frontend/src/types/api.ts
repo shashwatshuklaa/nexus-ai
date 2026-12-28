@@ -1,11 +1,22 @@
+export type OrganizationRole = "admin" | "member" | "viewer";
+export type MembershipStatus = "active" | "invited" | "suspended";
+
 export interface HealthResponse {
   status: "ok";
   app_name: string;
   version: string;
-  environment: string;
+  environment?: string | null;
   timestamp: string;
-  uptime_seconds: number;
-  python_version: string;
+  uptime_seconds?: number | null;
+  python_version?: string | null;
+}
+
+export interface DatabaseStatusResponse {
+  reachable: boolean;
+  status: "connected" | "unavailable";
+  dialect: string | null;
+  latency_ms: number | null;
+  detail: string | null;
 }
 
 export interface OllamaModelInfo {
@@ -19,11 +30,124 @@ export interface OllamaModelInfo {
 export interface OllamaStatusResponse {
   reachable: boolean;
   status: "connected" | "unavailable" | "error";
-  base_url: string;
+  error_code?: string | null;
   model_count: number;
   models: OllamaModelInfo[];
   latency_ms: number | null;
   detail: string | null;
+}
+
+export interface UserSummary {
+  id: string;
+  email: string;
+  name: string;
+  status: string;
+  active_organization_id: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrganizationMembershipSummary {
+  membership_id: string;
+  organization_id: string;
+  name: string;
+  slug: string;
+  role: OrganizationRole;
+  status: string;
+  permissions: string[];
+  created_at: string;
+}
+
+export interface AuthSessionResponse {
+  access_token: string;
+  token_type: "bearer";
+  expires_in: number;
+  user: UserSummary;
+  organizations: OrganizationMembershipSummary[];
+}
+
+export interface CurrentUserResponse {
+  user: UserSummary;
+  organizations: OrganizationMembershipSummary[];
+}
+
+export interface OrganizationResponse {
+  id: string;
+  name: string;
+  slug: string;
+  role: OrganizationRole;
+  permissions: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface OrganizationSwitchResponse {
+  active_organization_id: string;
+  organization: OrganizationResponse;
+}
+
+export interface OrganizationMemberResponse {
+  membership_id: string;
+  user_id: string;
+  email: string;
+  name: string;
+  role: OrganizationRole;
+  status: string;
+  created_at: string;
+}
+
+export type InvitationStatus = "pending" | "accepted" | "revoked" | "expired";
+
+export interface InvitationCreateResponse {
+  id: string;
+  organization_id: string;
+  email: string;
+  role: OrganizationRole;
+  status: InvitationStatus;
+  expires_at: string;
+  created_at: string;
+  // Returned ONLY in development/test environments; always null in staging/production.
+  invitation_token: string | null;
+}
+
+export interface InvitationSummaryResponse {
+  id: string;
+  organization_id: string;
+  email: string;
+  role: OrganizationRole;
+  status: InvitationStatus;
+  expires_at: string;
+  accepted_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface PendingUserInvitationResponse {
+  id: string;
+  organization_id: string;
+  organization_name: string;
+  organization_slug: string;
+  role: OrganizationRole;
+  expires_at: string;
+  created_at: string;
+}
+
+export interface InvitationAcceptResponse {
+  invitation_id: string;
+  membership_id: string;
+  organization: OrganizationResponse;
+}
+
+export interface RegisterPayload {
+  email: string;
+  password: string;
+  name: string;
+  organization_name?: string;
+}
+
+export interface LoginPayload {
+  email: string;
+  password: string;
 }
 
 export interface ApiErrorEnvelope {

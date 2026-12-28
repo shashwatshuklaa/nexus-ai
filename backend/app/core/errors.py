@@ -35,14 +35,16 @@ def _get_request_id(request: Request) -> str | None:
     return getattr(request.state, "request_id", None)
 
 
-def _error_response(
+def build_error_response(
     request: Request,
     *,
     status_code: int,
     code: str,
     message: str,
     details: Any | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
+    """Build a standardized JSON error response envelope."""
     body = ErrorResponse(
         error=ErrorDetail(
             code=code,
@@ -51,7 +53,27 @@ def _error_response(
             details=details,
         )
     )
-    return JSONResponse(status_code=status_code, content=body.model_dump(exclude_none=True))
+    response = JSONResponse(status_code=status_code, content=body.model_dump(exclude_none=True))
+    if headers:
+        response.headers.update(headers)
+    return response
+
+
+def _error_response(
+    request: Request,
+    *,
+    status_code: int,
+    code: str,
+    message: str,
+    details: Any | None = None,
+) -> JSONResponse:
+    return build_error_response(
+        request,
+        status_code=status_code,
+        code=code,
+        message=message,
+        details=details,
+    )
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -68,13 +90,21 @@ def register_exception_handlers(app: FastAPI) -> None:
                 "request_id": _get_request_id(request),
             },
         )
-        return _error_response(
+        headers: dict[str, str] | None = None
+        if exc.code == "rate_limit_exceeded" and isinstance(exc.details, dict):
+            retry_after = exc.details.get("retry_after_seconds")
+            if retry_after is not None:
+                headers = {"Retry-After": str(retry_after)}
+        response = _error_response(
             request,
             status_code=exc.status_code,
             code=exc.code,
             message=exc.message,
             details=exc.details,
         )
+        if headers:
+            response.headers.update(headers)
+        return response
 
     @app.exception_handler(StarletteHTTPException)
     async def handle_http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:

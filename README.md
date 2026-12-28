@@ -2,158 +2,209 @@
 
 **Nexus AI** is a local-first, enterprise-grade AI knowledge assistant built around Retrieval-Augmented Generation (RAG).
 
-This repository currently implements **Milestone 1**: a clean, minimal, CPU-friendly full-stack foundation connecting a React + TypeScript frontend, a FastAPI backend, and a non-destructive connectivity check to a local Ollama runtime.
+This repository currently implements **Milestone 2** (including Security Remediation Phases 1 & 2): PostgreSQL persistence via Docker Compose & Alembic (`0001`–`0003`), Argon2id authentication with short-lived JWT access tokens (`aud`/`iss` verified), atomic refresh-token rotation with absolute family lifetime and replay detection, CSRF protection, bounded in-memory rate limiting, multi-tenant organizations with consent-based invitations, separated server-side RBAC, and integrated React authentication/workspace views with multi-tab synchronization.
 
-> **Out of scope in Milestone 1:** authentication, RBAC, multi-tenancy, databases/migrations, document ingestion, embeddings, vector storage, chat UI, and RAG orchestration.
+> **Out of scope in Milestone 2:** document upload/ingestion, embeddings, vector storage, chat UI, and RAG orchestration.
 
 ---
 
 ## Architecture Overview
 
 ```text
-nexus/
+Nexus/
+├── docker-compose.yml             # Local PostgreSQL 16 (loopback + persistent volume)
 ├── backend/
+│   ├── alembic.ini
+│   ├── alembic/
+│   │   ├── env.py                 # Reads NEXUS_DATABASE_URL dynamically
+│   │   └── versions/
+│   │       ├── 0001_initial_auth_tenancy.py
+│   │       ├── 0002_organization_invitations.py
+│   │       └── 0003_security_hardening_phase2.py
 │   ├── app/
 │   │   ├── api/
+│   │   │   ├── deps.py            # JWT auth, CSRF, rate limit, tenant & RBAC deps
 │   │   │   └── v1/
-│   │   │       ├── health.py      # GET /api/v1/health & /api/v1/health/ollama
-│   │   │       └── router.py      # v1 router registration
+│   │   │       ├── auth.py        # register, login, refresh, logout, me
+│   │   │       ├── health.py      # /health (minimal in prod); /db & /ollama (dev/test)
+│   │   │       ├── organizations.py # org CRUD, switch, invitations, members & roles
+│   │   │       └── router.py
 │   │   ├── core/
-│   │   │   ├── config.py          # pydantic-settings configuration
-│   │   │   ├── errors.py          # Structured JSON error handling
-│   │   │   └── logging.py         # Text / JSON structured logging
-│   │   ├── schemas/
-│   │   │   ├── common.py          # Shared error envelope schemas
-│   │   │   └── health.py          # Health & Ollama status schemas
-│   │   ├── services/
-│   │   │   └── ollama.py          # Read-only HTTPX client (/api/tags only)
-│   │   └── main.py                # FastAPI app factory, lifespan, middleware
-│   ├── tests/                     # pytest suite (app, health, mocked Ollama)
-│   └── pyproject.toml             # uv-managed dependencies, Ruff & pytest config
+│   │   │   ├── config.py          # pydantic-settings (+ strict staging/prod guards)
+│   │   │   ├── csrf.py            # X-Nexus-CSRF + Origin/Referer allowlist check
+│   │   │   ├── errors.py          # Structured JSON errors (+ Retry-After)
+│   │   │   ├── logging.py         # Text / JSON structured logging
+│   │   │   ├── permissions.py     # Roles & RBAC permission matrix
+│   │   │   ├── rate_limit.py      # Bounded LRU in-memory rate limiter (single-process)
+│   │   │   └── security.py        # Argon2id, PyJWT (iss/aud), SHA-256 token digests
+│   │   ├── db/
+│   │   │   ├── base.py            # DeclarativeBase + naming conventions
+│   │   │   └── session.py         # Pooled engine (+ timeouts), session dep, DB probe
+│   │   ├── models/
+│   │   │   └── entities.py        # Organization, User, Membership, RefreshToken, Invitation
+│   │   ├── schemas/               # Pydantic v2 contracts
+│   │   ├── services/              # Auth, Organization/Invitation/RBAC, Ollama logic
+│   │   └── main.py                # Security headers, CSP, conditional HSTS, request ID
+│   ├── tests/                     # App, auth, RBAC, Postgres concurrency, Phase 2 security
+│   └── pyproject.toml
 ├── frontend/
-│   ├── public/
-│   │   └── nexus-mark.svg
 │   ├── src/
-│   │   ├── api/
-│   │   │   ├── client.ts          # Typed backend API client
-│   │   │   └── client.test.ts     # Zero-dependency Node test suite
-│   │   ├── components/
-│   │   │   ├── ServiceCard.tsx
-│   │   │   └── StatusBadge.tsx
-│   │   ├── types/
-│   │   │   └── api.ts
-│   │   ├── App.tsx                # Nexus AI readiness dashboard
-│   │   ├── index.css              # Tailwind CSS v4 entry
-│   │   └── main.tsx
-│   ├── index.html
-│   ├── package.json
-│   ├── tsconfig*.json
-│   └── vite.config.ts             # React + Tailwind + /api dev proxy
+│   │   ├── api/                   # Typed client w/ in-memory JWT, CSRF, Web Locks & tests
+│   │   ├── components/            # AuthPage, OrganizationWorkspace, ServiceCard, StatusBadge
+│   │   ├── context/AuthContext.tsx # Multi-tab sync, session hint, safe logout handling
+│   │   ├── state/                 # authHelpers.ts, authTabSync.ts + unit tests
+│   │   └── App.tsx
+│   ├── vite.config.ts             # Dev proxy + build-time strict CSP injection
+│   └── package.json
 ├── docs/
-│   └── architecture.md
+│   └── architecture.md            # ER diagram, auth/invitation/CSRF lifecycles, RBAC matrix
 ├── .env.example
 └── .gitignore
 ```
 
-See [docs/architecture.md](docs/architecture.md) for component flow and design notes.
+See [docs/architecture.md](docs/architecture.md) for the entity-relationship diagram, refresh-token rotation and replay invariants, invitation lifecycle, CSRF rules, multi-tab coordination, and RBAC permission matrix.
 
 ---
 
 ## Prerequisites
 
-- **Python** `>=3.11,<3.14` (this machine uses system Python `3.13.5`)
+- **Python** `>=3.11,<3.14` (project venv at `backend/.venv`, managed by `uv`)
 - **[uv](https://docs.astral.sh/uv/)** `>=0.5`
 - **Node.js** `>=22` and **npm** `>=10`
-- *(Optional)* **Ollama** running locally on `http://127.0.0.1:11434` (the backend starts and passes health checks even when Ollama is offline)
+- **Docker** + **Docker Compose** plugin (for local PostgreSQL 16)
+- *(Optional)* **Ollama** running locally on `http://127.0.0.1:11434`
 
-No Docker, PostgreSQL, Redis, GPU, PyTorch, or paid API keys are required for Milestone 1.
+No Redis, GPU, PyTorch, or paid API keys are required.
 
 ---
 
 ## Environment Configuration
 
-Copy the example configuration file if you want local overrides:
+Copy `.env.example` to `.env` and replace the placeholder database password and JWT secret:
 
 ```bash
 cp .env.example .env
+# Generate a strong JWT secret:
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-| Variable | Default | Purpose |
-|---|---|---|
-| `NEXUS_APP_NAME` | `Nexus AI` | Display name returned by the API |
-| `NEXUS_APP_VERSION` | `0.1.0` | Application version |
-| `NEXUS_ENVIRONMENT` | `development` | `development`, `staging`, `production`, or `test` |
-| `NEXUS_DEBUG` | `false` | FastAPI debug mode |
-| `NEXUS_LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`–`CRITICAL`) |
-| `NEXUS_LOG_FORMAT` | `text` | `text` or `json` structured logs |
-| `NEXUS_API_V1_PREFIX` | `/api/v1` | URL prefix for API v1 routes |
-| `NEXUS_CORS_ORIGINS` | `["http://localhost:5173","http://127.0.0.1:5173"]` | Allowed browser origins (JSON array) |
-| `NEXUS_OLLAMA_BASE_URL` | `http://127.0.0.1:11434` | Local Ollama server base URL |
-| `NEXUS_OLLAMA_TIMEOUT_SECONDS` | `3.0` | Request timeout for `/api/tags` probe |
-| `VITE_API_BASE_URL` | `""` | Frontend API origin (leave empty in dev to use Vite's `/api` proxy) |
+Key variables:
+- **PostgreSQL / DB:** `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `POSTGRES_PORT`, `NEXUS_DATABASE_URL`, `NEXUS_DB_POOL_SIZE`, `NEXUS_DB_MAX_OVERFLOW`, `NEXUS_DB_POOL_TIMEOUT_SECONDS`, `NEXUS_DB_POOL_RECYCLE_SECONDS`, `NEXUS_DB_STATEMENT_TIMEOUT_MS` (`10000`), `NEXUS_DB_LOCK_TIMEOUT_MS` (`5000`).
+- **JWT & Sessions:** `NEXUS_JWT_SECRET_KEY` (`>= 32` chars; placeholders/low-entropy rejected in `staging`/`production`), `NEXUS_JWT_ALGORITHM` (`HS256`), `NEXUS_JWT_ISSUER` (`nexus-ai`), `NEXUS_JWT_AUDIENCE` (`nexus-ai-api`), `NEXUS_ACCESS_TOKEN_EXPIRE_MINUTES` (`15`), `NEXUS_REFRESH_TOKEN_EXPIRE_DAYS` (`7`), `NEXUS_REFRESH_TOKEN_FAMILY_MAX_DAYS` (`30`, must be `>=` refresh expiry).
+- **Cookies, CSRF & Invitations:** `NEXUS_COOKIE_NAME`, `NEXUS_COOKIE_SECURE` (`false` in local dev, **must be `true`** in `staging`/`production`), `NEXUS_COOKIE_SAMESITE` (`lax`; `none` requires `secure=true`), `NEXUS_COOKIE_DOMAIN`, `NEXUS_CSRF_HEADER_NAME` (`X-Nexus-CSRF`), `NEXUS_CSRF_HEADER_VALUE` (`1`), `NEXUS_INVITATION_EXPIRE_DAYS` (`7`).
+- **CORS, Proxies & HSTS:** `NEXUS_CORS_ORIGINS` (must be explicit `https://` origins in `staging`/`production`; no loopback in `production`), `NEXUS_TRUSTED_PROXIES` (empty by default; forwarded headers are ignored unless the immediate peer IP matches), `NEXUS_ENABLE_HSTS` (`true`; emitted only in `staging`/`production` over HTTPS).
+- **Rate Limiting (single-process in-memory):** `NEXUS_AUTH_RATE_LIMIT_ENABLED`, `NEXUS_AUTH_RATE_LIMIT_MAX_REQUESTS` (`20`), `NEXUS_AUTH_LOGIN_ACCOUNT_MAX_REQUESTS` (`10`), `NEXUS_AUTH_RATE_LIMIT_WINDOW_SECONDS` (`60`), `NEXUS_AUTH_RATE_LIMIT_MAX_KEYS` (`10000`).
+- **Ollama:** `NEXUS_OLLAMA_BASE_URL`, `NEXUS_OLLAMA_TIMEOUT_SECONDS` (diagnostics enabled in `development`/`test` only).
+- **Frontend:** `VITE_API_BASE_URL` (leave empty in dev to use Vite's `/api` proxy).
 
-Never commit `.env` files or secrets to source control.
+Never commit `.env` or real secrets.
 
 ---
 
-## Backend Setup
+## Security & Operational Notes
 
-> If another Python virtual environment (such as `/home/krishna/ml/.venv`) is active in your shell, prefix `uv` commands with `env -u VIRTUAL_ENV` or run `deactivate` first so dependencies stay isolated inside `backend/.venv`.
+### CSRF Requirements for Manual Requests (`curl` / Scripts)
+`POST /api/v1/auth/refresh` and `POST /api/v1/auth/logout` are cookie-authenticated state-changing endpoints protected by CSRF validation in **all** environments. Manual calls must include:
+- Header `X-Nexus-CSRF: 1` (matching `NEXUS_CSRF_HEADER_NAME`/`NEXUS_CSRF_HEADER_VALUE`), **and**
+- A trusted `Origin` header matching `NEXUS_CORS_ORIGINS` (e.g., `Origin: http://localhost:5173`), or a trusted `Referer` when `Origin` is absent.
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/v1/auth/refresh \
+  -H "Origin: http://localhost:5173" \
+  -H "X-Nexus-CSRF: 1" \
+  -b cookies.txt -c cookies.txt
+```
+
+### Consent-Based Organization Invitations
+- Administrators invite users by email via `POST /api/v1/organizations/{id}/invitations` (legacy `POST .../members` delegates to the same flow).
+- Existing users remain `invited` with **zero organization access** until they explicitly accept using the single-use hashed token (`POST /api/v1/organizations/invitations/accept` or `/{id}/invitations/accept`).
+- Raw invitation tokens are returned **once** in `development`/`test` only (always `null` in `staging`/`production`, never logged). No paid email provider is required for local dev.
+
+### Multi-Tab Authentication Synchronization
+- The frontend stores access tokens **only in JS memory** and uses a non-sensitive `localStorage` flag (`nexus_has_session = "1"`, no tokens or PII) to avoid unnecessary `/auth/refresh` calls for first-time unauthenticated visitors.
+- Simultaneous tab refreshes are serialized with the Web Locks API (`navigator.locks`), and `BroadcastChannel` propagates `login`, `account_switch`, and `logout` events across tabs without broadcasting tokens.
+- A failed server logout never clears the local session silently or emits misleading cross-tab logout broadcasts.
+
+### Production Documentation, Diagnostics & Static Headers
+- In `staging`/`production`, `/docs`, `/redoc`, `/openapi.json`, `/api/v1/health/db`, and `/api/v1/health/ollama` are disabled (`404`), and `GET /api/v1/health` returns minimal liveness metadata (`status`, `app_name`, `version`, `timestamp`). The React dashboard detects this and displays a neutral **Disabled** state instead of calling disabled probes.
+- The backend emits `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, strict API CSP, `Cache-Control: no-store` on `/api/v1/*`, and conditional `Strict-Transport-Security`.
+- The production frontend build (`frontend/dist/`) injects a build-time CSP `<meta>` tag. Your production static web server / reverse proxy serving `frontend/dist/` **must also** send HTTP response headers: `X-Frame-Options: DENY` (or CSP `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Strict-Transport-Security` over HTTPS.
+
+---
+
+## Database Operations (Docker Compose + Alembic)
+
+### Start / Stop PostgreSQL
+
+```bash
+docker compose up -d postgres
+docker compose ps
+docker compose down          # keeps persistent volume `nexus_postgres_data`
+```
+
+### Run Migrations (`0001` → `0002` → `0003`)
 
 ```bash
 cd backend
-env -u VIRTUAL_ENV uv sync
+.venv/bin/alembic upgrade head
+.venv/bin/alembic current
+.venv/bin/alembic check          # verify models match migrations
+.venv/bin/alembic downgrade base # rollback (destructive to tables)
 ```
 
-### Run Backend (Development)
+### Backup & Restore
 
 ```bash
-cd backend
-.venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
-```
+# Backup
+docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-nexus}" "${POSTGRES_DB:-nexus_ai}" > nexus_backup.sql
 
-Endpoints:
-- `GET http://127.0.0.1:8000/api/v1/health` — independent backend health & metadata
-- `GET http://127.0.0.1:8000/api/v1/health/ollama` — read-only Ollama `/api/tags` check (never loads models)
-- `GET http://127.0.0.1:8000/docs` — interactive OpenAPI documentation
-
----
-
-## Frontend Setup
-
-```bash
-cd frontend
-npm install
-```
-
-### Run Frontend (Development)
-
-```bash
-cd frontend
-npm run dev
-```
-
-Open `http://127.0.0.1:5173` in your browser. Vite proxies `/api` requests to `http://127.0.0.1:8000`.
-
-### Build Frontend (Production)
-
-```bash
-cd frontend
-npm run build
-npm run preview
+# Restore
+docker compose exec -T postgres psql -U "${POSTGRES_USER:-nexus}" "${POSTGRES_DB:-nexus_ai}" < nexus_backup.sql
 ```
 
 ---
 
-## Testing & Verification Commands
+## Running the Application
 
 ### Backend
 
 ```bash
 cd backend
-.venv/bin/pytest
+env -u VIRTUAL_ENV uv sync
+.venv/bin/alembic upgrade head
+.venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+Interactive OpenAPI docs (development/test only): `http://127.0.0.1:8000/docs`
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`.
+
+---
+
+## Testing & Verification
+
+### Backend (SQLite unit tests — default)
+
+```bash
+cd backend
+.venv/bin/pytest -v
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
+```
+
+### Backend (PostgreSQL integration + concurrency tests)
+
+```bash
+cd backend
+NEXUS_TEST_DATABASE_URL="postgresql+psycopg://nexus:<password>@127.0.0.1:5432/nexus_ai" .venv/bin/pytest -v
 ```
 
 ### Frontend

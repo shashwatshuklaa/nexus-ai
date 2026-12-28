@@ -1,14 +1,20 @@
 [project]
 name = "nexus-backend"
-version = "0.1.0"
-description = "Backend API foundation for Nexus AI — Enterprise AI Knowledge Assistant"
+version = "0.2.0"
+description = "Backend API, database, multi-tenancy, and authentication foundation for Nexus AI"
 readme = "../README.md"
 requires-python = ">=3.11,<3.14"
 dependencies = [
+    "alembic>=1.14,<2.0",
+    "argon2-cffi>=23.1,<26.0",
+    "email-validator>=2.2,<3.0",
     "fastapi>=0.115,<1.0",
     "httpx>=0.27,<1.0",
+    "psycopg[binary]>=3.2,<4.0",
     "pydantic>=2.9,<3.0",
     "pydantic-settings>=2.6,<3.0",
+    "pyjwt>=2.10,<3.0",
+    "sqlalchemy>=2.0.36,<3.0",
     "uvicorn>=0.32,<1.0",
 ]
 
@@ -29,7 +35,7 @@ addopts = "-q --strict-markers"
 [tool.ruff]
 target-version = "py311"
 line-length = 100
-src = ["app", "tests"]
+src = ["app", "tests", "alembic"]
 
 [tool.ruff.lint]
 select = [

@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { apiClient } from "./api/client.ts";
+import { AuthPage } from "./components/AuthPage.tsx";
+import { OrganizationWorkspace } from "./components/OrganizationWorkspace.tsx";
 import { ServiceCard } from "./components/ServiceCard.tsx";
 import type { BadgeTone } from "./components/StatusBadge.tsx";
-import type { HealthResponse, OllamaStatusResponse } from "./types/api.ts";
+import { AuthProvider, useAuth } from "./context/AuthContext.tsx";
+import { areDiagnosticsEnabled, normalizeAppPath } from "./state/authHelpers.ts";
+import type {
+  DatabaseStatusResponse,
+  HealthResponse,
+  OllamaStatusResponse,
+} from "./types/api.ts";
 
 interface AsyncState<T> {
   loading: boolean;
@@ -11,17 +19,9 @@ interface AsyncState<T> {
   error: string | null;
 }
 
-const INITIAL_HEALTH: AsyncState<HealthResponse> = {
-  loading: true,
-  data: null,
-  error: null,
-};
-
-const INITIAL_OLLAMA: AsyncState<OllamaStatusResponse> = {
-  loading: true,
-  data: null,
-  error: null,
-};
+const INITIAL_HEALTH: AsyncState<HealthResponse> = { loading: true, data: null, error: null };
+const INITIAL_DB: AsyncState<DatabaseStatusResponse> = { loading: true, data: null, error: null };
+const INITIAL_OLLAMA: AsyncState<OllamaStatusResponse> = { loading: true, data: null, error: null };
 
 function formatBytes(bytes: number | null): string {
   if (bytes === null || bytes <= 0) {
@@ -47,51 +47,90 @@ function formatUptime(seconds: number): string {
 }
 
 function getBackendStatus(state: AsyncState<HealthResponse>): { label: string; tone: BadgeTone } {
-  if (state.loading && !state.data) {
-    return { label: "Checking", tone: "checking" };
-  }
-  if (state.error || !state.data) {
-    return { label: "Unreachable", tone: "offline" };
-  }
+  if (state.loading && !state.data) return { label: "Checking", tone: "checking" };
+  if (state.error || !state.data) return { label: "Unreachable", tone: "offline" };
   return { label: "Operational", tone: "healthy" };
+}
+
+function getDbStatus(
+  state: AsyncState<DatabaseStatusResponse>,
+  diagnosticsDisabled: boolean,
+): { label: string; tone: BadgeTone } {
+  if (diagnosticsDisabled) return { label: "Disabled", tone: "checking" };
+  if (state.loading && !state.data) return { label: "Checking", tone: "checking" };
+  if (state.error || !state.data) return { label: "Check Failed", tone: "offline" };
+  if (state.data.status === "connected") return { label: "Connected", tone: "healthy" };
+  return { label: "Unavailable", tone: "offline" };
 }
 
 function getOllamaStatus(
   state: AsyncState<OllamaStatusResponse>,
+  diagnosticsDisabled: boolean,
 ): { label: string; tone: BadgeTone } {
-  if (state.loading && !state.data) {
-    return { label: "Checking", tone: "checking" };
-  }
-  if (state.error || !state.data) {
-    return { label: "Check Failed", tone: "offline" };
-  }
-  if (state.data.status === "connected") {
-    return { label: "Connected", tone: "healthy" };
-  }
-  if (state.data.status === "error") {
-    return { label: "Degraded", tone: "warning" };
-  }
+  if (diagnosticsDisabled) return { label: "Disabled", tone: "checking" };
+  if (state.loading && !state.data) return { label: "Checking", tone: "checking" };
+  if (state.error || !state.data) return { label: "Check Failed", tone: "offline" };
+  if (state.data.status === "connected") return { label: "Connected", tone: "healthy" };
+  if (state.data.status === "error") return { label: "Degraded", tone: "warning" };
   return { label: "Offline", tone: "warning" };
 }
 
 const ROADMAP_ITEMS = [
-  { name: "Foundation & Connectivity", detail: "FastAPI, React/TS, Ollama probe", status: "Active" },
-  { name: "Identity & Multi-Tenancy", detail: "Auth, RBAC, tenant isolation", status: "Planned" },
+  { name: "Foundation & Connectivity", detail: "FastAPI, React/TS, Ollama probe", status: "Done" },
+  { name: "Identity & Multi-Tenancy", detail: "Postgres, Argon2, JWT rotation, RBAC", status: "Active" },
   { name: "Document Ingestion", detail: "Parsing, chunking, indexing pipeline", status: "Planned" },
   { name: "Vector Storage & RAG", detail: "Embeddings, citations, grounded QA", status: "Planned" },
 ] as const;
 
-export default function App() {
+function Dashboard({ onLogout }: { onLogout: () => Promise<void> }) {
+  const { user, sessionNotice, clearSessionNotice } = useAuth();
   const [health, setHealth] = useState<AsyncState<HealthResponse>>(INITIAL_HEALTH);
+  const [dbStatus, setDbStatus] = useState<AsyncState<DatabaseStatusResponse>>(INITIAL_DB);
   const [ollama, setOllama] = useState<AsyncState<OllamaStatusResponse>>(INITIAL_OLLAMA);
+  const [diagnosticsDisabled, setDiagnosticsDisabled] = useState(false);
   const [lastChecked, setLastChecked] = useState<Date | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
   const checkServices = useCallback(async (signal?: AbortSignal) => {
     setIsRefreshing(true);
 
-    const [healthResult, ollamaResult] = await Promise.allSettled([
-      apiClient.getHealth(signal),
+    let healthData: HealthResponse | null = null;
+    try {
+      healthData = await apiClient.getHealth(signal);
+      if (signal?.aborted) {
+        return;
+      }
+      setHealth({ loading: false, data: healthData, error: null });
+    } catch (err) {
+      if (signal?.aborted) {
+        return;
+      }
+      setHealth({
+        loading: false,
+        data: null,
+        error: err instanceof Error ? err.message : "Unable to reach backend API.",
+      });
+      setDiagnosticsDisabled(false);
+      setDbStatus({ loading: false, data: null, error: "Backend API is unreachable." });
+      setOllama({ loading: false, data: null, error: "Backend API is unreachable." });
+      setLastChecked(new Date());
+      setIsRefreshing(false);
+      return;
+    }
+
+    // Do not call /health/db or /health/ollama when diagnostics are disabled in staging/prod.
+    if (!areDiagnosticsEnabled(healthData)) {
+      setDiagnosticsDisabled(true);
+      setDbStatus({ loading: false, data: null, error: null });
+      setOllama({ loading: false, data: null, error: null });
+      setLastChecked(new Date());
+      setIsRefreshing(false);
+      return;
+    }
+
+    setDiagnosticsDisabled(false);
+    const [dbResult, ollamaResult] = await Promise.allSettled([
+      apiClient.getDatabaseStatus(signal),
       apiClient.getOllamaStatus(signal),
     ]);
 
@@ -99,25 +138,31 @@ export default function App() {
       return;
     }
 
-    if (healthResult.status === "fulfilled") {
-      setHealth({ loading: false, data: healthResult.value, error: null });
-    } else {
-      const message =
-        healthResult.reason instanceof Error
-          ? healthResult.reason.message
-          : "Unable to reach backend API.";
-      setHealth({ loading: false, data: null, error: message });
-    }
+    setDbStatus(
+      dbResult.status === "fulfilled"
+        ? { loading: false, data: dbResult.value, error: null }
+        : {
+            loading: false,
+            data: null,
+            error:
+              dbResult.reason instanceof Error
+                ? dbResult.reason.message
+                : "Unable to check database status.",
+          },
+    );
 
-    if (ollamaResult.status === "fulfilled") {
-      setOllama({ loading: false, data: ollamaResult.value, error: null });
-    } else {
-      const message =
-        ollamaResult.reason instanceof Error
-          ? ollamaResult.reason.message
-          : "Unable to query Ollama connectivity.";
-      setOllama({ loading: false, data: null, error: message });
-    }
+    setOllama(
+      ollamaResult.status === "fulfilled"
+        ? { loading: false, data: ollamaResult.value, error: null }
+        : {
+            loading: false,
+            data: null,
+            error:
+              ollamaResult.reason instanceof Error
+                ? ollamaResult.reason.message
+                : "Unable to query Ollama connectivity.",
+          },
+    );
 
     setLastChecked(new Date());
     setIsRefreshing(false);
@@ -130,27 +175,38 @@ export default function App() {
   }, [checkServices]);
 
   const backendBadge = getBackendStatus(health);
-  const ollamaBadge = getOllamaStatus(ollama);
+  const dbBadge = getDbStatus(dbStatus, diagnosticsDisabled);
+  const ollamaBadge = getOllamaStatus(ollama, diagnosticsDisabled);
 
   return (
     <div className="mx-auto flex min-h-screen max-w-6xl flex-col px-6 py-10 sm:px-8 lg:px-10">
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800/80 pb-6">
         <div className="flex items-center gap-3.5">
-          <img src="/nexus-mark.svg" alt="Nexus AI logo" className="h-10 w-10 rounded-xl shadow-lg shadow-indigo-500/20" />
+          <img
+            src="/nexus-mark.svg"
+            alt="Nexus AI logo"
+            className="h-10 w-10 rounded-xl shadow-lg shadow-indigo-500/20"
+          />
           <div>
             <div className="flex items-center gap-2.5">
               <h1 className="text-xl font-semibold tracking-tight text-white">Nexus AI</h1>
               <span className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
-                Milestone 1
+                Milestone 2
               </span>
             </div>
             <p className="text-sm text-slate-400">Enterprise AI Knowledge Assistant</p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          {user && (
+            <div className="hidden text-right sm:block">
+              <p className="text-xs font-medium text-slate-200">{user.name}</p>
+              <p className="text-[11px] text-slate-500">{user.email}</p>
+            </div>
+          )}
           {lastChecked && (
-            <span className="text-xs text-slate-500">
+            <span className="hidden text-xs text-slate-500 md:inline">
               Updated {lastChecked.toLocaleTimeString()}
             </span>
           )}
@@ -158,138 +214,166 @@ export default function App() {
             type="button"
             onClick={() => void checkServices()}
             disabled={isRefreshing}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:border-indigo-500/60 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
+            className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 transition hover:border-indigo-500/60 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-60"
           >
             <span
               className={`h-1.5 w-1.5 rounded-full bg-indigo-400 ${isRefreshing ? "animate-ping" : ""}`}
               aria-hidden="true"
             />
-            {isRefreshing ? "Checking..." : "Refresh Status"}
+            {isRefreshing ? "Checking..." : "Refresh"}
+          </button>
+          <button
+            type="button"
+            onClick={() => void onLogout()}
+            className="cursor-pointer rounded-lg border border-slate-700/80 bg-slate-950 px-3 py-2 text-xs font-medium text-slate-300 transition hover:border-rose-500/50 hover:text-rose-200"
+          >
+            Sign Out
           </button>
         </div>
       </header>
 
       <main className="mt-8 flex-1 space-y-8">
-        <section className="rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/70 to-indigo-950/30 p-7">
-          <p className="text-xs font-medium uppercase tracking-widest text-indigo-400">
-            System Foundation
-          </p>
-          <h2 className="mt-2 max-w-2xl text-2xl font-semibold tracking-tight text-white sm:text-3xl">
-            Local-first platform readiness dashboard
-          </h2>
-          <p className="mt-3 max-w-2xl text-sm leading-6 text-slate-400">
-            This initial workspace verifies connectivity between the React client, the FastAPI
-            backend, and the local Ollama runtime without loading or downloading any models.
-          </p>
-        </section>
+        {sessionNotice && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+          >
+            <span>{sessionNotice}</span>
+            <button
+              type="button"
+              onClick={clearSessionNotice}
+              className="cursor-pointer rounded-md border border-amber-400/30 px-2 py-0.5 text-[11px] font-medium text-amber-100 hover:bg-amber-500/20"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+        <OrganizationWorkspace />
 
-        <div className="grid gap-6 lg:grid-cols-2">
+        <div className="grid gap-6 lg:grid-cols-3">
           <ServiceCard
             title="Backend API"
-            subtitle="FastAPI service health and runtime metadata (GET /api/v1/health)"
+            subtitle="FastAPI liveness (GET /api/v1/health)"
             statusLabel={backendBadge.label}
             tone={backendBadge.tone}
           >
             {health.data ? (
-              <dl className="grid grid-cols-2 gap-4 text-sm">
-                <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3.5">
-                  <dt className="text-xs text-slate-500">Application</dt>
-                  <dd className="mt-1 font-medium text-slate-100">{health.data.app_name}</dd>
-                </div>
-                <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3.5">
-                  <dt className="text-xs text-slate-500">Version</dt>
+              <dl className="grid grid-cols-2 gap-3 text-xs">
+                <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3">
+                  <dt className="text-slate-500">Version</dt>
                   <dd className="mt-1 font-mono text-slate-100">v{health.data.version}</dd>
                 </div>
-                <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3.5">
-                  <dt className="text-xs text-slate-500">Environment</dt>
-                  <dd className="mt-1 capitalize text-slate-100">{health.data.environment}</dd>
+                <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3">
+                  <dt className="text-slate-500">Environment</dt>
+                  <dd className="mt-1 capitalize text-slate-100">
+                    {health.data.environment ?? "production"}
+                  </dd>
                 </div>
-                <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3.5">
-                  <dt className="text-xs text-slate-500">Uptime / Python</dt>
+                <div className="col-span-2 rounded-xl border border-slate-800/80 bg-slate-950/50 p-3">
+                  <dt className="text-slate-500">Uptime / Python</dt>
                   <dd className="mt-1 font-mono text-slate-100">
-                    {formatUptime(health.data.uptime_seconds)} · {health.data.python_version}
+                    {health.data.uptime_seconds != null
+                      ? formatUptime(health.data.uptime_seconds)
+                      : "—"}{" "}
+                    · {health.data.python_version ?? "—"}
                   </dd>
                 </div>
               </dl>
             ) : health.error ? (
-              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
-                <p className="font-medium">Unable to connect to the FastAPI backend.</p>
-                <p className="mt-1 text-xs text-rose-300/90">{health.error}</p>
-              </div>
+              <p className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                {health.error}
+              </p>
             ) : (
-              <p className="text-sm text-slate-400">Contacting backend API...</p>
+              <p className="text-xs text-slate-400">Contacting backend API...</p>
             )}
           </ServiceCard>
 
           <ServiceCard
-            title="Local AI Runtime (Ollama)"
-            subtitle="Read-only model discovery via /api/tags (no model loading)"
+            title="Database"
+            subtitle="PostgreSQL probe (GET /api/v1/health/db)"
+            statusLabel={dbBadge.label}
+            tone={dbBadge.tone}
+          >
+            {diagnosticsDisabled ? (
+              <p className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3 text-xs text-slate-400">
+                Database diagnostics are disabled in staging/production.
+              </p>
+            ) : dbStatus.data ? (
+              <dl className="grid grid-cols-2 gap-3 text-xs">
+                <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3">
+                  <dt className="text-slate-500">Dialect</dt>
+                  <dd className="mt-1 font-mono text-slate-100">
+                    {dbStatus.data.dialect ?? "—"}
+                  </dd>
+                </div>
+                <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3">
+                  <dt className="text-slate-500">Latency</dt>
+                  <dd className="mt-1 font-mono text-slate-100">
+                    {dbStatus.data.latency_ms !== null ? `${dbStatus.data.latency_ms} ms` : "—"}
+                  </dd>
+                </div>
+                {dbStatus.data.detail && (
+                  <div className="col-span-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-rose-200">
+                    {dbStatus.data.detail}
+                  </div>
+                )}
+              </dl>
+            ) : dbStatus.error ? (
+              <p className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                {dbStatus.error}
+              </p>
+            ) : (
+              <p className="text-xs text-slate-400">Checking database connectivity...</p>
+            )}
+          </ServiceCard>
+
+          <ServiceCard
+            title="Local AI (Ollama)"
+            subtitle="Model discovery via /api/tags"
             statusLabel={ollamaBadge.label}
             tone={ollamaBadge.tone}
           >
-            {ollama.data ? (
-              <div className="space-y-4">
-                <dl className="grid grid-cols-3 gap-3 text-sm">
+            {diagnosticsDisabled ? (
+              <p className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3 text-xs text-slate-400">
+                Ollama diagnostics are disabled in staging/production.
+              </p>
+            ) : ollama.data ? (
+              <div className="space-y-3">
+                <dl className="grid grid-cols-2 gap-3 text-xs">
                   <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3">
-                    <dt className="text-xs text-slate-500">Endpoint</dt>
-                    <dd className="mt-1 truncate font-mono text-xs text-slate-200" title={ollama.data.base_url}>
-                      {ollama.data.base_url.replace(/^https?:\/\//, "")}
-                    </dd>
-                  </div>
-                  <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3">
-                    <dt className="text-xs text-slate-500">Models</dt>
+                    <dt className="text-slate-500">Models</dt>
                     <dd className="mt-1 font-medium text-slate-100">{ollama.data.model_count}</dd>
                   </div>
                   <div className="rounded-xl border border-slate-800/80 bg-slate-950/50 p-3">
-                    <dt className="text-xs text-slate-500">Latency</dt>
-                    <dd className="mt-1 font-mono text-xs text-slate-200">
+                    <dt className="text-slate-500">Latency</dt>
+                    <dd className="mt-1 font-mono text-slate-100">
                       {ollama.data.latency_ms !== null ? `${ollama.data.latency_ms} ms` : "—"}
                     </dd>
                   </div>
                 </dl>
 
-                {ollama.data.detail && (
-                  <p className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
-                    {ollama.data.detail}
-                  </p>
-                )}
-
-                {ollama.data.models.length > 0 ? (
+                {ollama.data.models.length > 0 && (
                   <ul className="divide-y divide-slate-800/80 overflow-hidden rounded-xl border border-slate-800/80 bg-slate-950/40">
                     {ollama.data.models.map((model) => (
                       <li
                         key={model.name}
-                        className="flex items-center justify-between gap-4 px-4 py-2.5 text-xs"
+                        className="flex items-center justify-between gap-3 px-3 py-2 text-xs"
                       >
-                        <div className="min-w-0">
-                          <p className="truncate font-mono font-medium text-slate-100">
-                            {model.name}
-                          </p>
-                          <p className="text-slate-500">
-                            {[model.family, model.parameter_size, model.quantization_level]
-                              .filter(Boolean)
-                              .join(" · ") || "Local GGUF model"}
-                          </p>
-                        </div>
-                        <span className="shrink-0 font-mono text-slate-400">
+                        <span className="truncate font-mono text-slate-200">{model.name}</span>
+                        <span className="shrink-0 font-mono text-slate-500">
                           {formatBytes(model.size_bytes)}
                         </span>
                       </li>
                     ))}
                   </ul>
-                ) : ollama.data.reachable && ollama.data.status === "connected" ? (
-                  <p className="text-xs text-slate-500">
-                    Ollama is reachable, with no local models reported.
-                  </p>
-                ) : null}
+                )}
               </div>
             ) : ollama.error ? (
-              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
-                <p className="font-medium">Could not complete Ollama status check.</p>
-                <p className="mt-1 text-xs text-rose-300/90">{ollama.error}</p>
-              </div>
+              <p className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                {ollama.error}
+              </p>
             ) : (
-              <p className="text-sm text-slate-400">Querying Ollama connectivity...</p>
+              <p className="text-xs text-slate-400">Querying Ollama connectivity...</p>
             )}
           </ServiceCard>
         </div>
@@ -303,7 +387,9 @@ export default function App() {
                 className={`rounded-xl border p-4 ${
                   item.status === "Active"
                     ? "border-indigo-500/40 bg-indigo-500/10"
-                    : "border-slate-800/80 bg-slate-950/40"
+                    : item.status === "Done"
+                      ? "border-emerald-500/30 bg-emerald-500/5"
+                      : "border-slate-800/80 bg-slate-950/40"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -312,7 +398,9 @@ export default function App() {
                     className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
                       item.status === "Active"
                         ? "bg-indigo-500/20 text-indigo-300"
-                        : "bg-slate-800 text-slate-400"
+                        : item.status === "Done"
+                          ? "bg-emerald-500/20 text-emerald-300"
+                          : "bg-slate-800 text-slate-400"
                     }`}
                   >
                     {item.status}
@@ -326,9 +414,74 @@ export default function App() {
       </main>
 
       <footer className="mt-10 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-5 text-xs text-slate-500">
-        <span>Nexus AI · Local CPU-friendly foundation</span>
-        <span>Auth, ingestion, vector storage, and RAG are intentionally deferred</span>
+        <span>Nexus AI · Multi-tenant auth & RBAC foundation</span>
+        <span>Document ingestion, vector storage, and RAG start in Milestone 3</span>
       </footer>
     </div>
+  );
+}
+
+function AppRouter() {
+  const { user, isInitializing, logout } = useAuth();
+  const [path, setPath] = useState<"/login" | "/register" | "/">(() =>
+    normalizeAppPath(window.location.pathname),
+  );
+
+  const navigate = useCallback((target: "/login" | "/register" | "/") => {
+    if (window.location.pathname !== target) {
+      window.history.pushState({}, "", target);
+    }
+    setPath(target);
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setPath(normalizeAppPath(window.location.pathname));
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    if (isInitializing) {
+      return;
+    }
+    if (!user && path === "/") {
+      navigate("/login");
+    } else if (user && (path === "/login" || path === "/register")) {
+      navigate("/");
+    }
+  }, [isInitializing, user, path, navigate]);
+
+  if (isInitializing) {
+    return (
+      <div className="flex min-h-screen items-center justify-center">
+        <div className="flex items-center gap-3 text-sm text-slate-400">
+          <span className="h-2 w-2 animate-ping rounded-full bg-indigo-400" />
+          Restoring session...
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <AuthPage mode={path === "/register" ? "register" : "login"} onNavigate={navigate} />;
+  }
+
+  return (
+    <Dashboard
+      onLogout={async () => {
+        const loggedOut = await logout();
+        if (loggedOut) {
+          navigate("/login");
+        }
+      }}
+    />
+  );
+}
+
+export default function App() {
+  return (
+    <AuthProvider>
+      <AppRouter />
+    </AuthProvider>
   );
 }
