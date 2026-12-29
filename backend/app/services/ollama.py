@@ -1,4 +1,4 @@
-"""Ollama connectivity client and bounded local embedding client."""
+"""Ollama connectivity client and bounded local embedding/chat client."""
 
 import logging
 import math
@@ -28,6 +28,19 @@ class OllamaEmbeddingError(AppError):
     ) -> None:
         super().__init__(message, code=code, status_code=status_code)
         self.retryable = retryable
+
+
+class OllamaChatError(AppError):
+    """Sanitized error raised when local Ollama chat generation fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        status_code: int = status.HTTP_503_SERVICE_UNAVAILABLE,
+    ) -> None:
+        super().__init__(message, code=code, status_code=status_code)
 
 
 def _parse_models(payload: Any) -> list[OllamaModelInfo]:
@@ -131,8 +144,40 @@ def _validate_embeddings_payload(
     return validated
 
 
+def _validate_chat_payload(payload: Any) -> str:
+    """Validate Ollama `/api/chat` output and return stripped assistant text."""
+    if not isinstance(payload, dict):
+        raise OllamaChatError(
+            "AI runtime returned an invalid response payload.",
+            code="ollama_invalid_response",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+        )
+    message = payload.get("message")
+    if not isinstance(message, dict):
+        raise OllamaChatError(
+            "AI runtime response is missing a message object.",
+            code="ollama_invalid_response",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+        )
+    tool_calls = message.get("tool_calls")
+    if tool_calls:
+        raise OllamaChatError(
+            "AI runtime attempted an unsupported tool call.",
+            code="ollama_invalid_response",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+        )
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise OllamaChatError(
+            "AI runtime returned an empty answer.",
+            code="ollama_invalid_response",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+        )
+    return content.strip()
+
+
 class OllamaService:
-    """Checks connectivity and generates bounded local embeddings via Ollama."""
+    """Checks connectivity and calls bounded local Ollama embedding and chat APIs."""
 
     def __init__(
         self,
@@ -332,3 +377,104 @@ class OllamaService:
                 all_embeddings.extend(batch_vectors)
 
         return all_embeddings
+
+    def generate_chat_sync(
+        self,
+        messages: Sequence[dict[str, str]],
+        *,
+        model: str,
+        timeout_seconds: float | None = None,
+        temperature: float = 0.1,
+        num_predict: int = 512,
+    ) -> str:
+        """Generate a bounded non-streaming chat completion via `/api/chat` without tools."""
+        if not messages:
+            raise OllamaChatError(
+                "Chat request messages cannot be empty.",
+                code="ollama_invalid_request",
+                status_code=status.HTTP_400_BAD_REQUEST,
+            )
+
+        effective_timeout = self.timeout_seconds if timeout_seconds is None else timeout_seconds
+        url = f"{self.base_url}/api/chat"
+        request_body = {
+            "model": model,
+            "messages": [{"role": m["role"], "content": m["content"]} for m in messages],
+            "stream": False,
+            "options": {
+                "temperature": max(0.0, min(temperature, 1.0)),
+                "num_predict": max(32, min(num_predict, 2048)),
+            },
+        }
+        started = time.perf_counter()
+
+        try:
+            with httpx.Client(
+                timeout=effective_timeout,
+                transport=self._sync_transport,
+            ) as client:
+                response = client.post(url, json=request_body)
+                latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+                response.raise_for_status()
+                payload = response.json()
+        except httpx.TimeoutException as exc:
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            logger.warning(
+                "Ollama chat request timed out",
+                extra={"model": model, "message_count": len(messages), "latency_ms": latency_ms},
+            )
+            raise OllamaChatError(
+                "Answer generation timed out.",
+                code="ollama_timeout",
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            ) from exc
+        except httpx.ConnectError as exc:
+            logger.warning("Ollama chat service is unreachable")
+            raise OllamaChatError(
+                "AI runtime is currently unavailable.",
+                code="ollama_unreachable",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            status_code = exc.response.status_code
+            is_transient = status_code >= 500 or status_code == 429
+            logger.warning(
+                "Ollama chat endpoint returned non-success status",
+                extra={
+                    "model": model,
+                    "status_code": status_code,
+                    "latency_ms": latency_ms,
+                },
+            )
+            raise OllamaChatError(
+                "AI runtime returned an error response.",
+                code="ollama_http_error",
+                status_code=(
+                    status.HTTP_503_SERVICE_UNAVAILABLE
+                    if is_transient
+                    else status.HTTP_502_BAD_GATEWAY
+                ),
+            ) from exc
+        except httpx.RequestError as exc:
+            logger.warning(
+                "Ollama chat request failed",
+                extra={"error_type": type(exc).__name__},
+            )
+            raise OllamaChatError(
+                "Network error while contacting the AI runtime.",
+                code="ollama_network_error",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            ) from exc
+        except ValueError as exc:
+            logger.warning(
+                "Ollama chat response was invalid JSON",
+                extra={"error_type": type(exc).__name__},
+            )
+            raise OllamaChatError(
+                "AI runtime returned an invalid response payload.",
+                code="ollama_invalid_response",
+                status_code=status.HTTP_502_BAD_GATEWAY,
+            ) from exc
+
+        return _validate_chat_payload(payload)
