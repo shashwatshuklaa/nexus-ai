@@ -1,0 +1,94 @@
+"""Standalone PostgreSQL-backed ingestion worker (`python -m app.worker`)."""
+
+import logging
+import os
+import signal
+import socket
+import threading
+import uuid
+from types import FrameType
+
+from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging
+from app.db.session import create_db_engine, create_session_factory
+from app.services.ingestion import process_next_job
+from app.services.ollama import OllamaService
+from app.services.storage import LocalDocumentStorage
+
+logger = logging.getLogger(__name__)
+
+
+def build_worker_id() -> str:
+    return f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
+def run_worker(
+    settings: Settings | None = None,
+    *,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Run the single-worker polling loop until SIGINT/SIGTERM or `stop_event` is set."""
+    app_settings = settings or get_settings()
+    configure_logging(level=app_settings.log_level, log_format=app_settings.log_format)
+
+    engine = create_db_engine(app_settings)
+    session_factory = create_session_factory(engine)
+    if engine is None or session_factory is None:
+        raise RuntimeError("NEXUS_DATABASE_URL must be configured before starting the worker.")
+
+    storage = LocalDocumentStorage(app_settings.document_storage_dir)
+    ollama_service = OllamaService(
+        base_url=app_settings.ollama_base_url,
+        timeout_seconds=app_settings.ollama_rag_timeout_seconds,
+    )
+    worker_id = build_worker_id()
+    shutdown = stop_event or threading.Event()
+
+    def _handle_signal(signum: int, _frame: FrameType | None) -> None:
+        logger.info(
+            "Received shutdown signal; finishing current job before exit",
+            extra={"worker_id": worker_id, "signal": signum},
+        )
+        shutdown.set()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
+
+    logger.info(
+        "Starting Nexus AI ingestion worker",
+        extra={
+            "worker_id": worker_id,
+            "poll_interval_seconds": app_settings.worker_poll_interval_seconds,
+            "lease_seconds": app_settings.worker_lease_seconds,
+            "max_attempts": app_settings.worker_max_attempts,
+            "embed_model": app_settings.ollama_embed_model,
+        },
+    )
+
+    try:
+        while not shutdown.is_set():
+            try:
+                outcome = process_next_job(
+                    session_factory,
+                    storage=storage,
+                    ollama_service=ollama_service,
+                    settings=app_settings,
+                    worker_id=worker_id,
+                )
+            except Exception:
+                logger.exception(
+                    "Unhandled error in ingestion worker poll cycle",
+                    extra={"worker_id": worker_id},
+                )
+                outcome = None
+
+            if outcome is None:
+                shutdown.wait(app_settings.worker_poll_interval_seconds)
+    finally:
+        engine.dispose()
+        logger.info("Stopped Nexus AI ingestion worker", extra={"worker_id": worker_id})
+
+
+if __name__ == "__main__":
+    run_worker()

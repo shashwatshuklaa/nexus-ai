@@ -1,0 +1,515 @@
+"""PostgreSQL-backed document ingestion worker service.
+
+Transaction discipline: database locks/transactions are NEVER held during
+filesystem reads, PDF/DOCX extraction, chunking, or Ollama embedding calls.
+"""
+
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import delete, select, update
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import Settings
+from app.core.errors import AppError
+from app.models.entities import Document, DocumentChunk, IngestionJob
+from app.services.chunking import chunk_extracted_document
+from app.services.extraction import DocumentExtractionError, extract_document_text
+from app.services.ollama import OllamaEmbeddingError, OllamaService
+from app.services.storage import LocalDocumentStorage
+
+logger = logging.getLogger(__name__)
+_MAX_ERROR_MESSAGE_LENGTH = 500
+_MAX_BACKOFF_SECONDS = 300
+_BASE_BACKOFF_SECONDS = 5
+_EMBED_BATCH_SIZE = 16
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _sanitize_error_message(message: str) -> str:
+    return message.strip()[:_MAX_ERROR_MESSAGE_LENGTH]
+
+
+def _compute_backoff_seconds(attempt_count: int) -> int:
+    exponent = max(0, attempt_count - 1)
+    return min(_MAX_BACKOFF_SECONDS, _BASE_BACKOFF_SECONDS * (2**exponent))
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedJob:
+    """Immutable snapshot of a claimed job held outside DB transactions."""
+
+    job_id: uuid.UUID
+    organization_id: uuid.UUID
+    document_id: uuid.UUID
+    storage_key: str
+    file_extension: str
+    attempt_count: int
+    max_attempts: int
+
+
+def recover_stale_jobs(db: Session, *, now: datetime | None = None) -> int:
+    """Recover running jobs whose lease has expired (re-queue or mark failed)."""
+    current = now or _utcnow()
+    stale_jobs = list(
+        db.scalars(
+            select(IngestionJob)
+            .where(
+                IngestionJob.status == "running",
+                IngestionJob.lease_expires_at.is_not(None),
+                IngestionJob.lease_expires_at <= current,
+            )
+            .with_for_update(skip_locked=True)
+        ).all()
+    )
+    if not stale_jobs:
+        return 0
+
+    recovered = 0
+    for job in stale_jobs:
+        # Remove any partial chunks before re-queueing or failing.
+        db.execute(
+            delete(DocumentChunk).where(
+                DocumentChunk.organization_id == job.organization_id,
+                DocumentChunk.document_id == job.document_id,
+            )
+        )
+        document = db.scalar(
+            select(Document)
+            .where(
+                Document.id == job.document_id,
+                Document.organization_id == job.organization_id,
+            )
+            .with_for_update()
+        )
+        if document is None:
+            job.status = "cancelled"
+            job.locked_by = None
+            job.lease_expires_at = None
+            job.finished_at = current
+            job.updated_at = current
+            recovered += 1
+            continue
+
+        if job.attempt_count >= job.max_attempts:
+            job.status = "failed"
+            job.locked_by = None
+            job.lease_expires_at = None
+            job.error_code = "worker_lease_expired"
+            job.error_message = "Ingestion timed out after maximum retry attempts."
+            job.finished_at = current
+            job.updated_at = current
+            if document.status != "ready":
+                document.status = "failed"
+                document.chunk_count = 0
+                document.error_code = job.error_code
+                document.error_message = job.error_message
+                document.updated_at = current
+        else:
+            job.status = "queued"
+            job.locked_by = None
+            job.lease_expires_at = None
+            job.next_run_at = current
+            job.error_code = "worker_lease_expired"
+            job.error_message = "Previous worker lease expired; re-queued for processing."
+            job.updated_at = current
+            if document.status == "processing":
+                document.status = "pending"
+                document.updated_at = current
+        recovered += 1
+
+    db.commit()
+    logger.warning("Recovered stale ingestion jobs", extra={"count": recovered})
+    return recovered
+
+
+def claim_next_job(
+    db: Session,
+    *,
+    worker_id: str,
+    lease_seconds: int,
+    now: datetime | None = None,
+) -> ClaimedJob | None:
+    """Claim one eligible queued job using `SELECT ... FOR UPDATE SKIP LOCKED`."""
+    current = now or _utcnow()
+    lease_until = current + timedelta(seconds=lease_seconds)
+
+    candidate = db.scalar(
+        select(IngestionJob)
+        .where(
+            IngestionJob.status == "queued",
+            IngestionJob.next_run_at <= current,
+        )
+        .order_by(IngestionJob.next_run_at.asc(), IngestionJob.created_at.asc())
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+    if candidate is None:
+        return None
+
+    # Conditional UPDATE protects against double-claim even if SKIP LOCKED is a no-op (SQLite).
+    claimed_result = db.execute(
+        update(IngestionJob)
+        .where(
+            IngestionJob.id == candidate.id,
+            IngestionJob.status == "queued",
+        )
+        .values(
+            status="running",
+            attempt_count=IngestionJob.attempt_count + 1,
+            locked_by=worker_id,
+            lease_expires_at=lease_until,
+            started_at=candidate.started_at or current,
+            updated_at=current,
+        )
+    )
+    if claimed_result.rowcount != 1:
+        db.rollback()
+        return None
+
+    db.refresh(candidate)
+    document = db.scalar(
+        select(Document)
+        .where(
+            Document.id == candidate.document_id,
+            Document.organization_id == candidate.organization_id,
+        )
+        .with_for_update()
+    )
+    if document is None:
+        candidate.status = "cancelled"
+        candidate.locked_by = None
+        candidate.lease_expires_at = None
+        candidate.finished_at = current
+        candidate.updated_at = current
+        db.commit()
+        return None
+
+    document.status = "processing"
+    document.error_code = None
+    document.error_message = None
+    document.updated_at = current
+
+    snapshot = ClaimedJob(
+        job_id=candidate.id,
+        organization_id=candidate.organization_id,
+        document_id=document.id,
+        storage_key=document.storage_key,
+        file_extension=document.file_extension,
+        attempt_count=candidate.attempt_count,
+        max_attempts=candidate.max_attempts,
+    )
+    db.commit()
+    return snapshot
+
+
+def _persist_ingestion_success(
+    db: Session,
+    *,
+    claimed: ClaimedJob,
+    worker_id: str,
+    chunks: list,
+    embeddings: list[list[float]],
+    embedding_model: str,
+) -> str:
+    """Atomically replace chunks and mark document ready + job succeeded."""
+    now = _utcnow()
+    document = db.scalar(
+        select(Document)
+        .where(
+            Document.id == claimed.document_id,
+            Document.organization_id == claimed.organization_id,
+        )
+        .with_for_update()
+    )
+    if document is None:
+        db.rollback()
+        logger.info(
+            "Skipping ingestion commit because document was deleted",
+            extra={
+                "organization_id": str(claimed.organization_id),
+                "document_id": str(claimed.document_id),
+                "job_id": str(claimed.job_id),
+            },
+        )
+        return "document_deleted"
+
+    job = db.scalar(
+        select(IngestionJob)
+        .where(
+            IngestionJob.id == claimed.job_id,
+            IngestionJob.organization_id == claimed.organization_id,
+        )
+        .with_for_update()
+    )
+    if job is None or job.status != "running" or job.locked_by != worker_id:
+        db.rollback()
+        logger.warning(
+            "Skipping ingestion commit because worker lease is no longer owned",
+            extra={"job_id": str(claimed.job_id), "worker_id": worker_id},
+        )
+        return "lease_lost"
+
+    # Idempotently clear any prior partial chunks before inserting the new complete set.
+    db.execute(
+        delete(DocumentChunk).where(
+            DocumentChunk.organization_id == claimed.organization_id,
+            DocumentChunk.document_id == claimed.document_id,
+        )
+    )
+
+    chunk_rows = [
+        DocumentChunk(
+            organization_id=claimed.organization_id,
+            document_id=claimed.document_id,
+            chunk_index=chunk.chunk_index,
+            content=chunk.content,
+            char_count=chunk.char_count,
+            page_number=chunk.page_number,
+            section_title=chunk.section_title,
+            embedding_model=embedding_model,
+            embedding=vector,
+            created_at=now,
+        )
+        for chunk, vector in zip(chunks, embeddings, strict=True)
+    ]
+    db.add_all(chunk_rows)
+
+    document.status = "ready"
+    document.chunk_count = len(chunk_rows)
+    document.embedding_model = embedding_model
+    document.error_code = None
+    document.error_message = None
+    document.processed_at = now
+    document.updated_at = now
+
+    job.status = "succeeded"
+    job.locked_by = None
+    job.lease_expires_at = None
+    job.error_code = None
+    job.error_message = None
+    job.finished_at = now
+    job.updated_at = now
+
+    db.commit()
+    logger.info(
+        "Document ingestion succeeded",
+        extra={
+            "organization_id": str(claimed.organization_id),
+            "document_id": str(claimed.document_id),
+            "job_id": str(claimed.job_id),
+            "chunk_count": len(chunk_rows),
+        },
+    )
+    return "succeeded"
+
+
+def _persist_ingestion_failure(
+    db: Session,
+    *,
+    claimed: ClaimedJob,
+    worker_id: str,
+    error_code: str,
+    error_message: str,
+    retryable: bool,
+) -> str:
+    """Clean up partial chunks and either schedule retry with backoff or mark failed."""
+    now = _utcnow()
+    safe_code = error_code[:64]
+    safe_message = _sanitize_error_message(error_message)
+
+    document = db.scalar(
+        select(Document)
+        .where(
+            Document.id == claimed.document_id,
+            Document.organization_id == claimed.organization_id,
+        )
+        .with_for_update()
+    )
+    if document is None:
+        db.rollback()
+        return "document_deleted"
+
+    job = db.scalar(
+        select(IngestionJob)
+        .where(
+            IngestionJob.id == claimed.job_id,
+            IngestionJob.organization_id == claimed.organization_id,
+        )
+        .with_for_update()
+    )
+    if job is None or job.status != "running" or job.locked_by != worker_id:
+        db.rollback()
+        return "lease_lost"
+
+    db.execute(
+        delete(DocumentChunk).where(
+            DocumentChunk.organization_id == claimed.organization_id,
+            DocumentChunk.document_id == claimed.document_id,
+        )
+    )
+
+    if retryable and claimed.attempt_count < claimed.max_attempts:
+        delay = _compute_backoff_seconds(claimed.attempt_count)
+        job.status = "queued"
+        job.locked_by = None
+        job.lease_expires_at = None
+        job.next_run_at = now + timedelta(seconds=delay)
+        job.error_code = safe_code
+        job.error_message = safe_message
+        job.updated_at = now
+
+        document.status = "pending"
+        document.chunk_count = 0
+        document.error_code = safe_code
+        document.error_message = safe_message
+        document.updated_at = now
+        db.commit()
+        logger.warning(
+            "Transient ingestion failure; scheduled retry",
+            extra={
+                "organization_id": str(claimed.organization_id),
+                "document_id": str(claimed.document_id),
+                "job_id": str(claimed.job_id),
+                "error_code": safe_code,
+                "attempt_count": claimed.attempt_count,
+                "retry_delay_seconds": delay,
+            },
+        )
+        return "retrying"
+
+    job.status = "failed"
+    job.locked_by = None
+    job.lease_expires_at = None
+    job.error_code = safe_code
+    job.error_message = safe_message
+    job.finished_at = now
+    job.updated_at = now
+
+    document.status = "failed"
+    document.chunk_count = 0
+    document.error_code = safe_code
+    document.error_message = safe_message
+    document.updated_at = now
+    db.commit()
+    logger.warning(
+        "Ingestion job failed permanently",
+        extra={
+            "organization_id": str(claimed.organization_id),
+            "document_id": str(claimed.document_id),
+            "job_id": str(claimed.job_id),
+            "error_code": safe_code,
+            "attempt_count": claimed.attempt_count,
+        },
+    )
+    return "failed"
+
+
+def process_next_job(
+    session_factory: sessionmaker[Session],
+    *,
+    storage: LocalDocumentStorage,
+    ollama_service: OllamaService,
+    settings: Settings,
+    worker_id: str,
+) -> str | None:
+    """Execute one poll cycle: recover stale jobs, claim one job, process outside DB tx."""
+    with session_factory() as db:
+        recover_stale_jobs(db)
+
+    with session_factory() as db:
+        claimed = claim_next_job(
+            db,
+            worker_id=worker_id,
+            lease_seconds=settings.worker_lease_seconds,
+        )
+
+    if claimed is None:
+        return None
+
+    # Heavy work (filesystem read, parsing, chunking, Ollama HTTP) runs with ZERO DB locks held.
+    try:
+        file_bytes = storage.read_bytes(
+            claimed.storage_key,
+            organization_id=claimed.organization_id,
+            max_bytes=settings.document_max_upload_bytes,
+        )
+        extracted = extract_document_text(
+            file_bytes,
+            claimed.file_extension,
+            max_pdf_pages=settings.document_max_pdf_pages,
+            max_docx_uncompressed_bytes=settings.document_max_docx_uncompressed_bytes,
+            max_extracted_chars=settings.document_max_extracted_chars,
+        )
+        chunks = chunk_extracted_document(
+            extracted,
+            chunk_size=settings.chunk_size_chars,
+            chunk_overlap=settings.chunk_overlap_chars,
+            max_chunks=settings.document_max_chunks,
+        )
+        if not chunks:
+            raise DocumentExtractionError(
+                "No extractable text chunks were produced from the document.",
+                code="no_extractable_text",
+                retryable=False,
+            )
+        embeddings = ollama_service.embed_texts_sync(
+            [chunk.content for chunk in chunks],
+            model=settings.ollama_embed_model,
+            expected_dimension=settings.ollama_embed_dimension,
+            batch_size=_EMBED_BATCH_SIZE,
+            timeout_seconds=settings.ollama_rag_timeout_seconds,
+        )
+    except (DocumentExtractionError, OllamaEmbeddingError) as exc:
+        with session_factory() as db:
+            return _persist_ingestion_failure(
+                db,
+                claimed=claimed,
+                worker_id=worker_id,
+                error_code=exc.code,
+                error_message=exc.message,
+                retryable=exc.retryable,
+            )
+    except AppError as exc:
+        with session_factory() as db:
+            return _persist_ingestion_failure(
+                db,
+                claimed=claimed,
+                worker_id=worker_id,
+                error_code=exc.code,
+                error_message=exc.message,
+                retryable=False,
+            )
+    except Exception:
+        logger.exception(
+            "Unexpected error during document ingestion",
+            extra={
+                "organization_id": str(claimed.organization_id),
+                "document_id": str(claimed.document_id),
+                "job_id": str(claimed.job_id),
+            },
+        )
+        with session_factory() as db:
+            return _persist_ingestion_failure(
+                db,
+                claimed=claimed,
+                worker_id=worker_id,
+                error_code="ingestion_internal_error",
+                error_message="Document processing failed unexpectedly.",
+                retryable=False,
+            )
+
+    with session_factory() as db:
+        return _persist_ingestion_success(
+            db,
+            claimed=claimed,
+            worker_id=worker_id,
+            chunks=chunks,
+            embeddings=embeddings,
+            embedding_model=settings.ollama_embed_model,
+        )

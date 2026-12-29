@@ -25,7 +25,7 @@ def test_db_url(tmp_path: Path) -> str:
 
 
 @pytest.fixture()
-def test_settings(test_db_url: str) -> Settings:
+def test_settings(test_db_url: str, tmp_path: Path) -> Settings:
     return Settings(
         app_name="Nexus AI",
         app_version="0.2.0-test",
@@ -44,6 +44,7 @@ def test_settings(test_db_url: str) -> Settings:
         auth_rate_limit_window_seconds=60,
         ollama_base_url="http://127.0.0.1:11434",
         ollama_timeout_seconds=1.0,
+        document_storage_dir=str(tmp_path / "uploads"),
     )
 
 

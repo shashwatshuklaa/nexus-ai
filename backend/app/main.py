@@ -16,6 +16,7 @@ from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging
 from app.core.rate_limit import InMemoryRateLimiter, is_request_from_trusted_proxy
 from app.db.session import create_db_engine, create_session_factory
+from app.services.storage import LocalDocumentStorage
 
 logger = logging.getLogger(__name__)
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -89,6 +90,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.db_engine = engine
     app.state.session_factory = session_factory
     app.state.auth_rate_limiter = rate_limiter
+    app.state.document_storage = LocalDocumentStorage(app_settings.document_storage_dir)
 
     app.add_middleware(
         CORSMiddleware,
