@@ -8,6 +8,11 @@ import type {
   AuthSessionResponse,
   CurrentUserResponse,
   DatabaseStatusResponse,
+  DocumentDetailResponse,
+  DocumentListResponse,
+  DocumentRetryResponse,
+  DocumentStatus,
+  DocumentUploadResponse,
   HealthResponse,
   InvitationAcceptResponse,
   InvitationCreateResponse,
@@ -20,6 +25,9 @@ import type {
   OrganizationRole,
   OrganizationSwitchResponse,
   PendingUserInvitationResponse,
+  RagAskResponse,
+  RagQueryPayload,
+  RagSearchResponse,
   RegisterPayload,
 } from "../types/api.ts";
 
@@ -39,6 +47,7 @@ export class ApiClientError extends Error {
   readonly code: string;
   readonly requestId?: string;
   readonly details?: unknown;
+  readonly retryAfterSeconds?: number;
 
   constructor(
     message: string,
@@ -46,6 +55,7 @@ export class ApiClientError extends Error {
     code = "request_failed",
     requestId?: string,
     details?: unknown,
+    retryAfterSeconds?: number,
   ) {
     super(message);
     this.name = "ApiClientError";
@@ -53,6 +63,7 @@ export class ApiClientError extends Error {
     this.code = code;
     this.requestId = requestId;
     this.details = details;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -75,9 +86,38 @@ interface RequestOptions {
   retryOnUnauthorized?: boolean;
 }
 
+export interface UploadProgressInfo {
+  loaded: number;
+  total: number | null;
+  percent: number | null;
+}
+
+export interface UploadRequestOptions {
+  signal?: AbortSignal;
+  onProgress?: (progress: UploadProgressInfo) => void;
+}
+
+export interface XmlHttpRequestLike {
+  upload: {
+    onprogress: ((event: { lengthComputable: boolean; loaded: number; total: number }) => void) | null;
+  };
+  onload: (() => void) | null;
+  onerror: (() => void) | null;
+  onabort: (() => void) | null;
+  status: number;
+  responseText: string;
+  withCredentials: boolean;
+  open(method: string, url: string, async?: boolean): void;
+  setRequestHeader(name: string, value: string): void;
+  getResponseHeader(name: string): string | null;
+  send(body: FormData): void;
+  abort(): void;
+}
+
 export interface ApiClientOptions {
   locks?: LockManagerLike | null;
   tabSync?: Pick<AuthTabSync, "withLock">;
+  xhrFactory?: (() => XmlHttpRequestLike) | null;
 }
 
 export function createApiClient(
@@ -137,31 +177,225 @@ export function createApiClient(
     identityMismatchHandler = handler;
   }
 
-  async function parseError(response: Response): Promise<ApiClientError> {
-    let message = `Request failed with HTTP ${response.status}`;
-    let code = "http_error";
-    let requestId = response.headers.get("X-Request-ID") ?? undefined;
-    let details: unknown = undefined;
+  function parseRetryAfterHeader(raw: string | null): number | undefined {
+    if (!raw) {
+      return undefined;
+    }
+    const parsed = Number.parseInt(raw.trim(), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  }
 
-    try {
-      const body = (await response.json()) as Partial<ApiErrorEnvelope>;
-      if (body.error?.message) {
-        message = body.error.message;
+  function buildErrorFromPayload(
+    status: number,
+    rawText: string,
+    requestIdHeader: string | null,
+    retryAfterHeader: string | null,
+  ): ApiClientError {
+    let message = `Request failed with HTTP ${status}`;
+    let code = "http_error";
+    let requestId = requestIdHeader ?? undefined;
+    let details: unknown = undefined;
+    const retryAfterSeconds = parseRetryAfterHeader(retryAfterHeader);
+
+    if (rawText) {
+      try {
+        const body = JSON.parse(rawText) as Partial<ApiErrorEnvelope>;
+        if (body.error?.message) {
+          message = body.error.message;
+        }
+        if (body.error?.code) {
+          code = body.error.code;
+        }
+        if (body.error?.request_id) {
+          requestId = body.error.request_id;
+        }
+        if (body.error?.details !== undefined) {
+          details = body.error.details;
+        }
+      } catch {
+        // Keep default HTTP error message when body is not JSON.
       }
-      if (body.error?.code) {
-        code = body.error.code;
-      }
-      if (body.error?.request_id) {
-        requestId = body.error.request_id;
-      }
-      if (body.error?.details !== undefined) {
-        details = body.error.details;
-      }
-    } catch {
-      // Keep default HTTP error message when body is not JSON.
     }
 
-    return new ApiClientError(message, response.status, code, requestId, details);
+    return new ApiClientError(message, status, code, requestId, details, retryAfterSeconds);
+  }
+
+  async function parseError(response: Response): Promise<ApiClientError> {
+    let rawText = "";
+    try {
+      rawText = await response.text();
+    } catch {
+      rawText = "";
+    }
+    return buildErrorFromPayload(
+      response.status,
+      rawText,
+      response.headers.get("X-Request-ID"),
+      response.headers.get("Retry-After"),
+    );
+  }
+
+  function resolveXhrFactory(): (() => XmlHttpRequestLike) | null {
+    if (options.xhrFactory !== undefined) {
+      return options.xhrFactory;
+    }
+    // Use XHR only with real browser fetch so custom fetch mocks stay ergonomic in tests.
+    if (fetchImpl === fetch && typeof XMLHttpRequest !== "undefined") {
+      return () => new XMLHttpRequest() as unknown as XmlHttpRequestLike;
+    }
+    return null;
+  }
+
+  async function uploadMultipart<T>(
+    path: string,
+    formData: FormData,
+    uploadOptions: UploadRequestOptions = {},
+    retryOnUnauthorized = true,
+  ): Promise<T> {
+    const { signal, onProgress } = uploadOptions;
+    if (signal?.aborted) {
+      throw new DOMException("Upload cancelled.", "AbortError");
+    }
+
+    const xhrFactory = onProgress ? resolveXhrFactory() : null;
+
+    if (xhrFactory) {
+      const result = await new Promise<{ ok: true; data: T } | { ok: false; error: ApiClientError }>(
+        (resolve, reject) => {
+          const xhr = xhrFactory();
+          const onAbortSignal = () => {
+            xhr.abort();
+          };
+          if (signal) {
+            signal.addEventListener("abort", onAbortSignal, { once: true });
+          }
+
+          const cleanup = () => {
+            if (signal) {
+              signal.removeEventListener("abort", onAbortSignal);
+            }
+          };
+
+          xhr.open("POST", `${normalizedBase}${path}`, true);
+          xhr.withCredentials = true;
+          xhr.setRequestHeader("Accept", "application/json");
+          // Do NOT set Content-Type manually; FormData boundary is generated by the browser.
+          if (accessToken) {
+            xhr.setRequestHeader("Authorization", `Bearer ${accessToken}`);
+          }
+
+          xhr.upload.onprogress = (event) => {
+            if (event.lengthComputable && event.total > 0) {
+              const percent = Math.min(100, Math.max(0, Math.round((event.loaded / event.total) * 100)));
+              onProgress?.({ loaded: event.loaded, total: event.total, percent });
+            } else {
+              onProgress?.({ loaded: event.loaded, total: null, percent: null });
+            }
+          };
+
+          xhr.onload = () => {
+            cleanup();
+            if (xhr.status >= 200 && xhr.status < 300) {
+              try {
+                resolve({ ok: true, data: JSON.parse(xhr.responseText) as T });
+              } catch {
+                resolve({
+                  ok: false,
+                  error: new ApiClientError(
+                    "Invalid JSON response from server.",
+                    xhr.status,
+                    "invalid_response",
+                    xhr.getResponseHeader("X-Request-ID") ?? undefined,
+                  ),
+                });
+              }
+              return;
+            }
+            resolve({
+              ok: false,
+              error: buildErrorFromPayload(
+                xhr.status,
+                xhr.responseText,
+                xhr.getResponseHeader("X-Request-ID"),
+                xhr.getResponseHeader("Retry-After"),
+              ),
+            });
+          };
+
+          xhr.onerror = () => {
+            cleanup();
+            reject(new TypeError("Network error while uploading document."));
+          };
+
+          xhr.onabort = () => {
+            cleanup();
+            reject(new DOMException("Upload cancelled.", "AbortError"));
+          };
+
+          xhr.send(formData);
+        },
+      );
+
+      if (result.ok) {
+        return result.data;
+      }
+
+      if (result.error.status === 401 && retryOnUnauthorized) {
+        try {
+          await refreshSession();
+        } catch (refreshError) {
+          if (
+            refreshError instanceof ApiClientError &&
+            refreshError.status === 401 &&
+            TERMINAL_REFRESH_ERROR_CODES.has(refreshError.code)
+          ) {
+            accessToken = null;
+            sessionExpiredHandler?.(refreshError);
+          }
+          throw refreshError;
+        }
+        return uploadMultipart<T>(path, formData, uploadOptions, false);
+      }
+
+      throw result.error;
+    }
+
+    const headers: Record<string, string> = { Accept: "application/json" };
+    // Never set Content-Type manually for FormData so the multipart boundary is preserved.
+    if (accessToken) {
+      headers.Authorization = `Bearer ${accessToken}`;
+    }
+
+    const response = await fetchImpl(`${normalizedBase}${path}`, {
+      method: "POST",
+      headers,
+      body: formData,
+      credentials: "include",
+      signal,
+    });
+
+    if (response.status === 401 && retryOnUnauthorized) {
+      try {
+        await refreshSession();
+      } catch (refreshError) {
+        if (
+          refreshError instanceof ApiClientError &&
+          refreshError.status === 401 &&
+          TERMINAL_REFRESH_ERROR_CODES.has(refreshError.code)
+        ) {
+          accessToken = null;
+          sessionExpiredHandler?.(refreshError);
+        }
+        throw refreshError;
+      }
+      return uploadMultipart<T>(path, formData, uploadOptions, false);
+    }
+
+    if (!response.ok) {
+      throw await parseError(response);
+    }
+
+    return (await response.json()) as T;
   }
 
   async function refreshSession(): Promise<AuthSessionResponse> {
@@ -444,6 +678,92 @@ export function createApiClient(
       return requestJson<{ message: string }>(
         `/api/v1/organizations/${organizationId}/members/${membershipId}`,
         { method: "DELETE", auth: true },
+      );
+    },
+
+    // Documents & asynchronous ingestion queue
+    uploadDocument(
+      organizationId: string,
+      file: File,
+      uploadOptions?: UploadRequestOptions,
+    ): Promise<DocumentUploadResponse> {
+      const formData = new FormData();
+      formData.append("file", file, file.name);
+      return uploadMultipart<DocumentUploadResponse>(
+        `/api/v1/organizations/${organizationId}/documents`,
+        formData,
+        uploadOptions,
+      );
+    },
+    listDocuments(
+      organizationId: string,
+      params: { limit?: number; offset?: number; status?: DocumentStatus } = {},
+      signal?: AbortSignal,
+    ): Promise<DocumentListResponse> {
+      const query = new URLSearchParams();
+      if (params.limit !== undefined) {
+        query.set("limit", String(params.limit));
+      }
+      if (params.offset !== undefined) {
+        query.set("offset", String(params.offset));
+      }
+      if (params.status) {
+        query.set("status", params.status);
+      }
+      const qs = query.toString();
+      return requestJson<DocumentListResponse>(
+        `/api/v1/organizations/${organizationId}/documents${qs ? `?${qs}` : ""}`,
+        { auth: true, signal },
+      );
+    },
+    getDocumentDetail(
+      organizationId: string,
+      documentId: string,
+      signal?: AbortSignal,
+    ): Promise<DocumentDetailResponse> {
+      return requestJson<DocumentDetailResponse>(
+        `/api/v1/organizations/${organizationId}/documents/${documentId}`,
+        { auth: true, signal },
+      );
+    },
+    retryDocumentIngestion(
+      organizationId: string,
+      documentId: string,
+    ): Promise<DocumentRetryResponse> {
+      return requestJson<DocumentRetryResponse>(
+        `/api/v1/organizations/${organizationId}/documents/${documentId}/retry`,
+        { method: "POST", auth: true },
+      );
+    },
+    deleteDocument(
+      organizationId: string,
+      documentId: string,
+    ): Promise<{ message: string }> {
+      return requestJson<{ message: string }>(
+        `/api/v1/organizations/${organizationId}/documents/${documentId}`,
+        { method: "DELETE", auth: true },
+      );
+    },
+
+    // Tenant-scoped vector retrieval & grounded RAG
+    searchKnowledge(
+      organizationId: string,
+      payload: RagQueryPayload,
+      signal?: AbortSignal,
+    ): Promise<RagSearchResponse> {
+      return requestJson<RagSearchResponse>(
+        `/api/v1/organizations/${organizationId}/rag/search`,
+        { method: "POST", body: payload, auth: true, signal },
+      );
+    },
+    askKnowledge(
+      organizationId: string,
+      payload: RagQueryPayload,
+      signal?: AbortSignal,
+    ): Promise<RagAskResponse> {
+      return requestJson<RagAskResponse>(
+        `/api/v1/organizations/${organizationId}/rag/ask`,
+        { method: "POST", body: payload, auth: true, signal },
       );
     },
   };

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { apiClient } from "./api/client.ts";
 import { AuthPage } from "./components/AuthPage.tsx";
+import { KnowledgeWorkspace } from "./components/KnowledgeWorkspace.tsx";
 import { OrganizationWorkspace } from "./components/OrganizationWorkspace.tsx";
 import { ServiceCard } from "./components/ServiceCard.tsx";
 import type { BadgeTone } from "./components/StatusBadge.tsx";
@@ -77,13 +78,13 @@ function getOllamaStatus(
 
 const ROADMAP_ITEMS = [
   { name: "Foundation & Connectivity", detail: "FastAPI, React/TS, Ollama probe", status: "Done" },
-  { name: "Identity & Multi-Tenancy", detail: "Postgres, Argon2, JWT rotation, RBAC", status: "Active" },
-  { name: "Document Ingestion", detail: "Parsing, chunking, indexing pipeline", status: "Planned" },
-  { name: "Vector Storage & RAG", detail: "Embeddings, citations, grounded QA", status: "Planned" },
+  { name: "Identity & Multi-Tenancy", detail: "Postgres, Argon2, JWT rotation, RBAC", status: "Done" },
+  { name: "Document Ingestion", detail: "Safe uploads, chunking, PG job queue", status: "Done" },
+  { name: "Vector Storage & RAG", detail: "pgvector, citations, Ask Nexus UI", status: "Active" },
 ] as const;
 
 function Dashboard({ onLogout }: { onLogout: () => Promise<void> }) {
-  const { user, sessionNotice, clearSessionNotice } = useAuth();
+  const { user, activeOrganization, sessionNotice, clearSessionNotice } = useAuth();
   const [health, setHealth] = useState<AsyncState<HealthResponse>>(INITIAL_HEALTH);
   const [dbStatus, setDbStatus] = useState<AsyncState<DatabaseStatusResponse>>(INITIAL_DB);
   const [ollama, setOllama] = useState<AsyncState<OllamaStatusResponse>>(INITIAL_OLLAMA);
@@ -179,7 +180,7 @@ function Dashboard({ onLogout }: { onLogout: () => Promise<void> }) {
   const ollamaBadge = getOllamaStatus(ollama, diagnosticsDisabled);
 
   return (
-    <div className="mx-auto flex min-h-screen max-w-6xl flex-col px-6 py-10 sm:px-8 lg:px-10">
+    <div className="mx-auto flex min-h-screen max-w-7xl flex-col px-6 py-10 sm:px-8 lg:px-10">
       <header className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800/80 pb-6">
         <div className="flex items-center gap-3.5">
           <img
@@ -191,7 +192,7 @@ function Dashboard({ onLogout }: { onLogout: () => Promise<void> }) {
             <div className="flex items-center gap-2.5">
               <h1 className="text-xl font-semibold tracking-tight text-white">Nexus AI</h1>
               <span className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
-                Milestone 2
+                Milestone 3
               </span>
             </div>
             <p className="text-sm text-slate-400">Enterprise AI Knowledge Assistant</p>
@@ -247,6 +248,12 @@ function Dashboard({ onLogout }: { onLogout: () => Promise<void> }) {
               Dismiss
             </button>
           </div>
+        )}
+        {activeOrganization && (
+          <KnowledgeWorkspace
+            key={activeOrganization.organization_id}
+            organization={activeOrganization}
+          />
         )}
         <OrganizationWorkspace />
 
@@ -414,8 +421,8 @@ function Dashboard({ onLogout }: { onLogout: () => Promise<void> }) {
       </main>
 
       <footer className="mt-10 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/70 pt-5 text-xs text-slate-500">
-        <span>Nexus AI · Multi-tenant auth & RBAC foundation</span>
-        <span>Document ingestion, vector storage, and RAG start in Milestone 3</span>
+        <span>Nexus AI · Multi-tenant pgvector RAG workspace</span>
+        <span>Local-first document ingestion and grounded citations via Ollama</span>
       </footer>
     </div>
   );

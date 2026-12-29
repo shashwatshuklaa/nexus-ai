@@ -158,3 +158,106 @@ export interface ApiErrorEnvelope {
     details?: unknown;
   };
 }
+
+export type DocumentExtension = "pdf" | "docx" | "txt" | "md";
+export type DocumentStatus = "pending" | "processing" | "ready" | "failed";
+export type IngestionJobType = "ingest" | "reindex";
+export type IngestionJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+
+export interface IngestionJobSummaryResponse {
+  id: string;
+  document_id: string;
+  job_type: IngestionJobType;
+  status: IngestionJobStatus;
+  attempt_count: number;
+  max_attempts: number;
+  error_code: string | null;
+  error_message: string | null;
+  next_run_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DocumentSummaryResponse {
+  id: string;
+  organization_id: string;
+  uploaded_by_user_id: string | null;
+  original_filename: string;
+  file_extension: DocumentExtension;
+  mime_type: string;
+  size_bytes: number;
+  content_hash: string;
+  status: DocumentStatus;
+  chunk_count: number;
+  embedding_model: string | null;
+  error_code: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+  processed_at: string | null;
+}
+
+export interface DocumentDetailResponse extends DocumentSummaryResponse {
+  latest_job: IngestionJobSummaryResponse | null;
+}
+
+export interface DocumentUploadResponse {
+  document: DocumentSummaryResponse;
+  job: IngestionJobSummaryResponse;
+}
+
+export interface DocumentRetryResponse {
+  document: DocumentSummaryResponse;
+  job: IngestionJobSummaryResponse;
+}
+
+export interface DocumentListResponse {
+  items: DocumentSummaryResponse[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface RagQueryPayload {
+  question: string;
+  top_k?: number;
+}
+
+export interface RagRetrievedChunk {
+  citation_id: string;
+  chunk_id: string;
+  document_id: string;
+  original_filename: string;
+  chunk_index: number;
+  content: string;
+  page_number: number | null;
+  section_title: string | null;
+  cosine_distance: number;
+  similarity_score: number;
+}
+
+export interface RagSearchResponse {
+  question: string;
+  top_k: number;
+  results: RagRetrievedChunk[];
+}
+
+export interface RagCitation {
+  citation_id: string;
+  document_id: string;
+  original_filename: string;
+  chunk_id: string;
+  page_number: number | null;
+  section_title: string | null;
+}
+
+export interface RagAskResponse {
+  question: string;
+  answer: string;
+  citations: RagCitation[];
+  insufficient_evidence: boolean;
+  model: string;
+  retrieved_count: number;
+}

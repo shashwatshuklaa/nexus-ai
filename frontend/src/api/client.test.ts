@@ -8,6 +8,8 @@ import {
   CSRF_HEADER_VALUE,
   createApiClient,
   resolveApiBaseUrl,
+  type UploadProgressInfo,
+  type XmlHttpRequestLike,
 } from "./client.ts";
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -360,5 +362,201 @@ describe("api client", () => {
       },
     );
     assert.equal(client.getAccessToken(), "active-token");
+  });
+
+  it("uploads multipart FormData without manual Content-Type boundary and supports progress + retry", async () => {
+    const progressEvents: UploadProgressInfo[] = [];
+    const seenHeaders: Array<Record<string, string>> = [];
+    let attempt = 0;
+
+    const fakeXhrFactory = (): XmlHttpRequestLike => {
+      const headers: Record<string, string> = {};
+      const xhr: XmlHttpRequestLike = {
+        upload: { onprogress: null },
+        onload: null,
+        onerror: null,
+        onabort: null,
+        status: 0,
+        responseText: "",
+        withCredentials: false,
+        open() {},
+        setRequestHeader(name: string, value: string) {
+          headers[name] = value;
+        },
+        getResponseHeader(name: string) {
+          return name === "X-Request-ID" ? "req-upload-1" : null;
+        },
+        send(body: FormData) {
+          seenHeaders.push({ ...headers });
+          assert.ok(body.get("file") instanceof File);
+          attempt += 1;
+          xhr.upload.onprogress?.({ lengthComputable: true, loaded: 50, total: 100 });
+          xhr.upload.onprogress?.({ lengthComputable: true, loaded: 100, total: 100 });
+          if (attempt === 1) {
+            xhr.status = 401;
+            xhr.responseText = JSON.stringify({
+              error: { code: "access_token_expired", message: "Expired" },
+            });
+          } else {
+            xhr.status = 202;
+            xhr.responseText = JSON.stringify({
+              document: {
+                id: "doc-1",
+                organization_id: "org-1",
+                uploaded_by_user_id: "u1",
+                original_filename: "guide.md",
+                file_extension: "md",
+                mime_type: "text/markdown",
+                size_bytes: 100,
+                content_hash: "a".repeat(64),
+                status: "pending",
+                chunk_count: 0,
+                embedding_model: null,
+                error_code: null,
+                error_message: null,
+                created_at: "2026-12-30T00:00:00Z",
+                updated_at: "2026-12-30T00:00:00Z",
+                processed_at: null,
+              },
+              job: {
+                id: "job-1",
+                document_id: "doc-1",
+                job_type: "ingest",
+                status: "queued",
+                attempt_count: 0,
+                max_attempts: 3,
+                error_code: null,
+                error_message: null,
+                next_run_at: "2026-12-30T00:00:00Z",
+                started_at: null,
+                finished_at: null,
+                created_at: "2026-12-30T00:00:00Z",
+                updated_at: "2026-12-30T00:00:00Z",
+              },
+            });
+          }
+          xhr.onload?.();
+        },
+        abort() {
+          xhr.onabort?.();
+        },
+      };
+      return xhr;
+    };
+
+    const mockFetch: typeof fetch = async (input) => {
+      assert.equal(String(input), "/api/v1/auth/refresh");
+      return jsonResponse({
+        access_token: "fresh-token",
+        token_type: "bearer",
+        expires_in: 900,
+        user: { id: "u1", email: "a@b.com", name: "Alice" },
+        organizations: [],
+      });
+    };
+
+    const client = createApiClient("", mockFetch, { locks: null, xhrFactory: fakeXhrFactory });
+    client.setAccessToken("old-token");
+    const file = new File(["# Hello"], "guide.md", { type: "text/markdown" });
+    const result = await client.uploadDocument("org-1", file, {
+      onProgress: (p) => progressEvents.push(p),
+    });
+
+    assert.equal(result.document.id, "doc-1");
+    assert.equal(attempt, 2);
+    assert.equal(seenHeaders[0].Authorization, "Bearer old-token");
+    assert.equal(seenHeaders[1].Authorization, "Bearer fresh-token");
+    assert.equal(seenHeaders[0]["Content-Type"], undefined);
+    assert.equal(seenHeaders[1]["Content-Type"], undefined);
+    assert.deepEqual(
+      progressEvents.map((p) => p.percent),
+      [50, 100, 50, 100],
+    );
+  });
+
+  it("uploads multipart via fetch fallback without manual Content-Type and calls document & RAG APIs", async () => {
+    const requests: Array<{ url: string; method: string; contentType: string | null; body: unknown }> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      requests.push({
+        url,
+        method: init?.method ?? "GET",
+        contentType: headers.get("Content-Type"),
+        body: init?.body,
+      });
+
+      if (url.endsWith("/documents") && init?.method === "POST") {
+        return jsonResponse({ document: { id: "d1" }, job: { id: "j1" } }, 202);
+      }
+      if (url.includes("/documents?limit=10&offset=10&status=ready")) {
+        return jsonResponse({ items: [], total: 10, limit: 10, offset: 10 });
+      }
+      if (url.endsWith("/documents/d1") && (init?.method ?? "GET") === "GET") {
+        return jsonResponse({ id: "d1", status: "ready", latest_job: null });
+      }
+      if (url.endsWith("/documents/d1/retry")) {
+        return jsonResponse({ document: { id: "d1", status: "pending" }, job: { id: "j2" } }, 202);
+      }
+      if (url.endsWith("/documents/d1") && init?.method === "DELETE") {
+        return jsonResponse({ message: "Document deleted." });
+      }
+      if (url.endsWith("/rag/search")) {
+        return jsonResponse({ question: "leave", top_k: 5, results: [] });
+      }
+      if (url.endsWith("/rag/ask")) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "rate_limit_exceeded",
+              message: "Rate limit exceeded.",
+              request_id: "rl-99",
+            },
+          }),
+          {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "12" },
+          },
+        );
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const client = createApiClient("", mockFetch, { locks: null, xhrFactory: null });
+    client.setAccessToken("tok");
+
+    await client.uploadDocument("org-1", new File(["hi"], "note.txt", { type: "text/plain" }));
+    assert.ok(requests[0].body instanceof FormData);
+    assert.equal(requests[0].contentType, null);
+
+    await client.listDocuments("org-1", { limit: 10, offset: 10, status: "ready" });
+    await client.getDocumentDetail("org-1", "d1");
+    await client.retryDocumentIngestion("org-1", "d1");
+    await client.deleteDocument("org-1", "d1");
+    await client.searchKnowledge("org-1", { question: "leave" });
+
+    await assert.rejects(
+      () => client.askKnowledge("org-1", { question: "leave" }),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiClientError);
+        assert.equal(err.status, 429);
+        assert.equal(err.requestId, "rl-99");
+        assert.equal(err.retryAfterSeconds, 12);
+        return true;
+      },
+    );
+
+    assert.deepEqual(
+      requests.slice(1).map((r) => `${r.method} ${r.url}`),
+      [
+        "GET /api/v1/organizations/org-1/documents?limit=10&offset=10&status=ready",
+        "GET /api/v1/organizations/org-1/documents/d1",
+        "POST /api/v1/organizations/org-1/documents/d1/retry",
+        "DELETE /api/v1/organizations/org-1/documents/d1",
+        "POST /api/v1/organizations/org-1/rag/search",
+        "POST /api/v1/organizations/org-1/rag/ask",
+      ],
+    );
   });
 });
