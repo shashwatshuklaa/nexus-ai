@@ -18,12 +18,15 @@ import {
   formatKnowledgeApiError,
   formatRankSummary,
   formatRetrievalSourceLabel,
+  generateClientRequestId,
   getDocumentStatusMeta,
   getPaginationRange,
+  MAX_CONVERSATION_TITLE_CHARS,
   MAX_RAG_QUESTION_CHARS,
   shouldPollDocuments,
   shouldScheduleDocumentPoll,
   shouldSubmitQuestionKey,
+  validateConversationTitle,
   validateRagQuestion,
   validateUploadFile,
 } from "./knowledgeHelpers.ts";
@@ -310,6 +313,7 @@ describe("knowledge workspace helpers", () => {
       "src/components/AskNexusPanel.tsx",
       "src/components/DocumentDetailDialog.tsx",
       "src/components/SafeMarkdown.tsx",
+      "src/components/ConversationSidebar.tsx",
     ];
     for (const relPath of files) {
       const source = readFileSync(resolve(process.cwd(), relPath), "utf-8");
@@ -317,5 +321,21 @@ describe("knowledge workspace helpers", () => {
       assert.equal(source.includes("storage_key"), false, relPath);
       assert.equal(source.includes("innerHTML"), false, relPath);
     }
+  });
+
+  it("validates conversation titles and generates unique client request IDs", () => {
+    assert.equal(validateConversationTitle("   ").valid, false);
+    assert.equal(
+      validateConversationTitle("a".repeat(MAX_CONVERSATION_TITLE_CHARS + 1)).valid,
+      false,
+    );
+    const ok = validateConversationTitle("  Policy   review  ");
+    assert.equal(ok.valid, true);
+    assert.equal(ok.normalized, "Policy review");
+
+    const id1 = generateClientRequestId();
+    const id2 = generateClientRequestId();
+    assert.ok(id1.length >= 8);
+    assert.notEqual(id1, id2);
   });
 });

@@ -128,6 +128,29 @@ test.describe.serial("Nexus AI E2E critical user journeys", () => {
     await askInput.fill("How do I bake sourdough bread on Mars?");
     await page.getByRole("button", { name: "Send" }).click();
     await expect(page.getByText("Insufficient Evidence")).toBeVisible();
+
+    // Persistent conversation appears in sidebar, survives reload, supports feedback + rename.
+    const sidebar = page.getByRole("complementary", { name: "Private conversations" });
+    await expect(sidebar.getByText(/What is the standard warranty period/)).toBeVisible();
+    const helpfulBtn = page.getByRole("button", { name: "Helpful", exact: true }).first();
+    await expect(helpfulBtn).toBeVisible();
+    await helpfulBtn.click();
+    await expect(helpfulBtn).toHaveAttribute("aria-pressed", "true");
+
+    await page.reload();
+    await expect(sidebar.getByText(/What is the standard warranty period/)).toBeVisible();
+    await sidebar.getByRole("button", { name: /What is the standard warranty period/ }).first().click();
+    await expect(page.getByRole("button", { name: "Helpful", exact: true }).first()).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    // Rename conversation inline.
+    await sidebar.getByRole("button", { name: /Rename conversation/ }).first().click();
+    const renameInput = sidebar.getByRole("textbox", { name: "Rename conversation" });
+    await renameInput.fill("Warranty Q&A Thread");
+    await renameInput.press("Enter");
+    await expect(sidebar.getByText("Warranty Q&A Thread")).toBeVisible();
   });
 
   test("handles failed PDF retry, document deletion, error states, and org tenant isolation", async ({
@@ -167,6 +190,10 @@ test.describe.serial("Nexus AI E2E critical user journeys", () => {
     await page.locator("form").filter({ has: page.locator("#new-org-name") }).getByRole("button", { name: "Create", exact: true }).click();
     await expect(page.getByText("No documents in this organization yet")).toBeVisible();
     await expect(page.getByText("warranty_policy.txt")).toHaveCount(0);
+    await expect(page.getByText("Warranty Q&A Thread")).toHaveCount(0);
+    await expect(
+      page.getByRole("complementary", { name: "Private conversations" }).getByText(/No saved conversations yet/),
+    ).toBeVisible();
 
     // Error state: mock 429 rate_limit_exceeded on /rag/ask/stream.
     await page.route("**/api/v1/organizations/*/rag/ask/stream", async (route) => {
@@ -284,8 +311,12 @@ test.describe.serial("Nexus AI E2E critical user journeys", () => {
     await expect(page.locator("#knowledge-file-input")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Delete" })).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Retry" })).toHaveCount(0);
-    // Viewer can still query Ask Nexus.
+    // Viewer can still query Ask Nexus, and admin's private conversation is NOT visible.
     await expect(page.locator("#ask-nexus-input")).toBeVisible();
+    await expect(page.getByText("Warranty Q&A Thread")).toHaveCount(0);
+    await expect(
+      page.getByRole("complementary", { name: "Private conversations" }).getByText(/No saved conversations yet/),
+    ).toBeVisible();
   });
 
   test("pauses document polling when browser tab is hidden and resumes when visible", async ({

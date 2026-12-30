@@ -1,6 +1,6 @@
 # Nexus AI — Architecture & Security Notes
 
-This document describes the complete **Milestones 1–4**, **Milestone 5A**, and **Milestone 5B** architecture for **Nexus AI**.
+This document describes the complete **Milestones 1–4** and **Milestones 5A–5C** architecture for **Nexus AI**.
 
 ## System Overview & Data Flow
 
@@ -34,7 +34,7 @@ FastAPI Backend (:8000)
         └── PostgreSQL 16 (pgvector/pgvector:pg16, Alembic 0001–0007)
 ```
 
-## Database Schema & Migrations (`0001`–`0007`)
+## Database Schema & Migrations (`0001`–`0008`)
 
 - `0001_initial_auth_tenancy`: `organizations`, `users`, `organization_memberships`, `refresh_tokens`.
 - `0002_organization_invitations`: `organization_invitations` (single-use hashed consent flow).
@@ -43,6 +43,7 @@ FastAPI Backend (:8000)
 - `0005_phase4a_integrity`: composite unique constraint `uq_documents_id_organization`, composite tenant FKs on `document_chunks` & `ingestion_jobs`, and partial unique index `uq_ingestion_jobs_one_active_per_document` (`status IN ('queued', 'running')`).
 - `0006_rag_hybrid_fts`: PostgreSQL-only GIN expression indexes `ix_document_chunks_fts_simple` (with `translate(..., '-_/:.', '     ')` to prevent negative-integer lexemes for hyphenated codes) and `ix_document_chunks_fts_english`. Managed in migration + excluded in `alembic/env.py` `_include_object` so SQLite metadata remains portable.
 - `0007_m5a_reindex_gen_heartbeats`: adds `documents.active_generation`, `document_chunks.generation` (replaces unique constraint with `(document_id, generation, chunk_index)` + `ix_document_chunks_org_doc_generation`), `ingestion_jobs.target_generation`, and `worker_heartbeats` table.
+- `0008_conversations_messages`: adds `conversations` (`UNIQUE(id, organization_id, user_id)`, `UNIQUE(organization_id, user_id, creation_request_id)`, `CHECK (length(trim(title)) >= 1)`, `CHECK (creation_request_id IS NULL OR length(trim(creation_request_id)) >= 1)`, `ix_conversations_org_user_updated`) and `conversation_messages` (composite FK `(conversation_id, organization_id, user_id)` `ON DELETE CASCADE`, `UNIQUE(conversation_id, sequence_number)`, `UNIQUE(conversation_id, client_request_id, role)`, strict role/verification/feedback/retrieved-count CHECK constraints including `role = 'assistant' OR feedback IS NULL`, `ix_conv_messages_org_user_conv_seq`). No embeddings, storage keys, or raw HTML are stored in messages; citations are validated `RagCitation` JSON snapshots with no FK to `document_chunks` so deleting a source document never destroys conversation history.
 
 ### Global Lock Order
 
@@ -51,6 +52,7 @@ To prevent PostgreSQL deadlocks under concurrent requests and worker ticks, mult
 ```text
 Organization → OrganizationMembership → User → RefreshToken / OrganizationInvitation
 Document → IngestionJob → DocumentChunk
+Conversation → ConversationMessage
 ```
 
 ## Authentication, Multi-Tenancy & RBAC
@@ -115,6 +117,14 @@ Document → IngestionJob → DocumentChunk
 - **Safe Retention (`prune`):** dry-run by default; validates canonical `nexus-backup-<timestamp>[-label]` directories with `manifest.json` (never symlinks) and always protects at least `keep_last >= 1` newest bundles. No automated scheduler or external paid storage.
 - **Single-Host Production Stack:** `docker-compose.prod.yml` runs `postgres`, one-shot `migrate`, non-root `backend` (`--workers 1`), non-root `worker`, unprivileged `frontend` (`nginxinc/nginx-unprivileged`), and `caddy` (`deploy/Caddyfile.example` for free Let's Encrypt TLS). All containers use `no-new-privileges`, dropped capabilities, and read-only filesystems where feasible (`tmpfs` for `/tmp`). Host-local Ollama is reached via `NEXUS_OLLAMA_BASE_URL` (no models bundled in images).
 
+## Persistent Conversations, Multi-Turn Context & Feedback (M5C)
+
+- **Privacy & Ownership:** conversations are strictly private per `(organization_id, user_id)` (never organization-shared). All APIs require active org membership + `Permission.KNOWLEDGE_READ`, and every query filters by both `organization_id` and `current_user.id`. Missing, cross-user (including org `admin`), and cross-org lookups return a uniform `404 conversation_not_found`.
+- **Atomic Post-Validation Persistence & Idempotency:** no raw message-insert endpoint exists. Both `/rag/ask` and `/rag/ask/stream` verify ownership and check `client_request_id` replay before invoking Ollama — for both follow-up turns (`find_existing_exchange`) and first-turn creation with `conversation_id` omitted (`find_existing_first_turn_exchange`). Streaming sends `meta`/`delta`/`verifying` without holding DB transactions open, skips persistence entirely on client cancellation or mid-stream error (zero orphan conversations or partial drafts), and persists `(conversation?, user_msg, assistant_msg)` atomically via a fresh short-lived DB session (`UNIQUE(organization_id, user_id, creation_request_id)` for first-turn races, `SELECT ... FOR UPDATE` on `Conversation` in PostgreSQL + `UNIQUE(conversation_id, sequence_number)` + `UNIQUE(conversation_id, client_request_id, role)` for follow-up turns). Persistence failures after generation return `persisted: false` with a sanitized `persistence_error` — never falsely claiming the answer was saved.
+- **Bounded Multi-Turn Context:** `get_recent_conversation_history()` loads only verified, non-replaced `(user, assistant)` pairs (excluding `unverified`/replaced replies along with their paired user prompt so rejected injection attempts do not enter context, plus `insufficient_evidence` refusals), bounded chronologically by `rag_history_max_messages` (`6`) and `rag_history_max_chars` (`2400`). `format_conversation_history_block()` escapes XML delimiters, neutralizes `[C#]` → `(C#)`, places `<conversation_history>` **before and separate from** `<reference_documents>`, and leaves single-turn prompts unchanged when empty. System prompt explicitly designates history as passive conversational context only, never authoritative source evidence or instructions.
+- **Feedback:** `PUT .../conversations/{conversation_id}/messages/{message_id}/feedback` allows only the conversation owner in the same organization to set, update, or clear (`null`) `"helpful"` / `"not_helpful"` on assistant messages (`422` on user messages, enforced at both service and DB CHECK levels).
+- **Frontend Navigation (`ConversationSidebar.tsx` + `KnowledgeWorkspace.tsx`):** responsive collapsible sidebar on mobile and two-pane layout on `lg+`, keyed by `organization_id` so switching organizations immediately clears and reloads state with zero cross-org leakage. Reuses `SafeMarkdown`, restores clickable citation links (graceful `404` message when a source document was deleted), shows honest persistence-failure warnings, preserves semantic-entailment disclaimer, and provides inline keyboard-accessible rename and `alertdialog` delete confirmation.
+
 ## Security Boundaries & Deferred Risks
 
 - **Indirect prompt injection:** prompt instructions + XML escaping + citation neutralization are defense-in-depth only; small local models remain vulnerable to cleverly phrased embedded instructions.
@@ -122,4 +132,4 @@ Document → IngestionJob → DocumentChunk
 - **JWT logout gap:** short-lived (`15m`) access tokens remain valid until expiry after logout.
 - **Static build headers:** production servers serving `frontend/dist/` must emit HTTP `X-Frame-Options: DENY` / CSP `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Strict-Transport-Security` (configured in `deploy/Caddyfile.example`, `deploy/nginx.conf.example`, and `frontend/nginx.conf`).
 - **Evaluation limits:** lexical numeric/code overlap proxy is not semantic entailment; no paid LLM-as-a-judge or neural cross-encoder reranker is used under the ₹0 constraint.
-- **Deferred beyond M5B:** persistent conversations & app shell, immutable audit logs, SMTP/Mailpit email verification & production invite delivery, org/member UI gaps, tags/collections/bulk upload, modal focus traps, document versioning, OCR, and PostgreSQL RLS.
+- **Deferred beyond M5C:** immutable audit logs, SMTP/Mailpit email verification & production invite delivery, org/member UI gaps, tags/collections/bulk upload, modal focus traps, document versioning, OCR, PostgreSQL RLS, and explicit conversation sharing.

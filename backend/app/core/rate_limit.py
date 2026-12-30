@@ -74,7 +74,7 @@ def resolve_rate_limit_partition(bucket: str) -> str:
         return base
     if base.startswith("doc_"):
         return "documents"
-    if base.startswith("rag_"):
+    if base.startswith(("rag_", "conv_")):
         return "rag"
     if base.startswith(("org_", "invite_", "member_")):
         return "organizations"

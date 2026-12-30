@@ -166,7 +166,14 @@ export function DocumentDetailDialog({
           return;
         }
         const formatted = formatKnowledgeApiError(err, "Unable to load document details.");
-        setError({ message: formatted.message, requestId: formatted.requestId });
+        const friendlyMessage =
+          err &&
+          typeof err === "object" &&
+          "status" in err &&
+          (err as { status?: unknown }).status === 404
+            ? "Source document is no longer available (it may have been deleted)."
+            : formatted.message;
+        setError({ message: friendlyMessage, requestId: formatted.requestId });
         setLoading(false);
       });
 

@@ -14,6 +14,7 @@ import {
   canRetryDocument,
   canWriteKnowledge,
   createStaleGuard,
+  DEFAULT_CONVERSATION_PAGE_SIZE,
   DEFAULT_DOCUMENT_PAGE_SIZE,
   DEFAULT_MAX_UPLOAD_BYTES,
   DEFAULT_POLL_INTERVAL_MS,
@@ -27,13 +28,18 @@ import {
   validateUploadFile,
 } from "../state/knowledgeHelpers.ts";
 import type {
+  ConversationMessageResponse,
+  ConversationSummaryResponse,
   DocumentStatus,
   DocumentSummaryResponse,
   OrganizationMembershipSummary,
 } from "../types/api.ts";
 import { AskNexusPanel } from "./AskNexusPanel.tsx";
+import { ConversationSidebar } from "./ConversationSidebar.tsx";
 import { DocumentDetailDialog } from "./DocumentDetailDialog.tsx";
 import { StatusBadge } from "./StatusBadge.tsx";
+
+const CONVERSATION_MESSAGES_PAGE_SIZE = 50;
 
 interface KnowledgeWorkspaceProps {
   organization: OrganizationMembershipSummary;
@@ -87,10 +93,35 @@ export function KnowledgeWorkspace({
     typeof document === "undefined" ? true : document.visibilityState !== "hidden",
   );
 
+  // Private per-(org, user) conversation workspace state (cleared on org switch via key={orgId}).
+  const [conversations, setConversations] = useState<ConversationSummaryResponse[]>([]);
+  const [conversationsTotal, setConversationsTotal] = useState(0);
+  const [conversationsOffset, setConversationsOffset] = useState(0);
+  const [conversationsLoading, setConversationsLoading] = useState(true);
+  const [conversationsError, setConversationsError] = useState<{
+    message: string;
+    requestId: string | null;
+  } | null>(null);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [activeConversationTitle, setActiveConversationTitle] = useState<string | null>(null);
+  const [loadedMessages, setLoadedMessages] = useState<ConversationMessageResponse[] | null>(null);
+  const [messagesOffset, setMessagesOffset] = useState(0);
+  const [messagesTotal, setMessagesTotal] = useState(0);
+  const [conversationLoading, setConversationLoading] = useState(false);
+  const [conversationError, setConversationError] = useState<{
+    message: string;
+    requestId: string | null;
+  } | null>(null);
+  const [isChatStreaming, setIsChatStreaming] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
   const listAbortRef = useRef<AbortController | null>(null);
   const listGuardRef = useRef(createStaleGuard());
+  const convListAbortRef = useRef<AbortController | null>(null);
+  const convListGuardRef = useRef(createStaleGuard());
+  const convDetailAbortRef = useRef<AbortController | null>(null);
+  const convDetailGuardRef = useRef(createStaleGuard());
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
   const wasHiddenRef = useRef<boolean>(false);
@@ -158,6 +189,88 @@ export function KnowledgeWorkspace({
     [canRead, offset, orgId, statusFilter],
   );
 
+  const loadConversations = useCallback(
+    async (opts: { silent?: boolean; targetOffset?: number } = {}) => {
+      if (!canRead) {
+        setConversationsLoading(false);
+        return;
+      }
+      const effectiveOffset = opts.targetOffset ?? conversationsOffset;
+      convListAbortRef.current?.abort();
+      const controller = new AbortController();
+      convListAbortRef.current = controller;
+      const token = convListGuardRef.current.next(orgId);
+      if (!opts.silent) {
+        setConversationsLoading(true);
+      }
+      setConversationsError(null);
+      try {
+        const res = await apiClient.listConversations(
+          orgId,
+          { limit: DEFAULT_CONVERSATION_PAGE_SIZE, offset: effectiveOffset },
+          controller.signal,
+        );
+        if (controller.signal.aborted || !convListGuardRef.current.isCurrent(orgId, token)) {
+          return;
+        }
+        setConversations(res.items);
+        setConversationsTotal(res.total);
+      } catch (err) {
+        if (controller.signal.aborted || !convListGuardRef.current.isCurrent(orgId, token)) {
+          return;
+        }
+        const formatted = formatKnowledgeApiError(err, "Unable to load conversations.");
+        setConversationsError({ message: formatted.message, requestId: formatted.requestId });
+      } finally {
+        if (convListGuardRef.current.isCurrent(orgId, token)) {
+          setConversationsLoading(false);
+          convListAbortRef.current = null;
+        }
+      }
+    },
+    [canRead, conversationsOffset, orgId],
+  );
+
+  const loadConversationDetail = useCallback(
+    async (conversationId: string, targetOffset = 0) => {
+      convDetailAbortRef.current?.abort();
+      const controller = new AbortController();
+      convDetailAbortRef.current = controller;
+      const key = `${orgId}:${conversationId}`;
+      const token = convDetailGuardRef.current.next(key);
+      setConversationLoading(true);
+      setConversationError(null);
+      try {
+        const detail = await apiClient.getConversationDetail(
+          orgId,
+          conversationId,
+          { limit: CONVERSATION_MESSAGES_PAGE_SIZE, offset: targetOffset },
+          controller.signal,
+        );
+        if (controller.signal.aborted || !convDetailGuardRef.current.isCurrent(key, token)) {
+          return;
+        }
+        setActiveConversationId(detail.conversation.id);
+        setActiveConversationTitle(detail.conversation.title);
+        setLoadedMessages(detail.items);
+        setMessagesOffset(detail.offset);
+        setMessagesTotal(detail.total);
+      } catch (err) {
+        if (controller.signal.aborted || !convDetailGuardRef.current.isCurrent(key, token)) {
+          return;
+        }
+        const formatted = formatKnowledgeApiError(err, "Unable to load conversation messages.");
+        setConversationError({ message: formatted.message, requestId: formatted.requestId });
+      } finally {
+        if (convDetailGuardRef.current.isCurrent(key, token)) {
+          setConversationLoading(false);
+          convDetailAbortRef.current = null;
+        }
+      }
+    },
+    [orgId],
+  );
+
   useEffect(() => {
     void loadDocuments();
     return () => {
@@ -170,6 +283,74 @@ export function KnowledgeWorkspace({
       }
     };
   }, [loadDocuments]);
+
+  useEffect(() => {
+    void loadConversations();
+    return () => {
+      convListAbortRef.current?.abort();
+      convListGuardRef.current.invalidate();
+      convDetailAbortRef.current?.abort();
+      convDetailGuardRef.current.invalidate();
+    };
+  }, [loadConversations]);
+
+  function handleSelectConversation(conversationId: string) {
+    setActiveConversationId(conversationId);
+    setLoadedMessages(null);
+    setMessagesOffset(0);
+    void loadConversationDetail(conversationId, 0);
+  }
+
+  function handleNewConversation() {
+    convDetailAbortRef.current?.abort();
+    convDetailGuardRef.current.invalidate();
+    setActiveConversationId(null);
+    setActiveConversationTitle(null);
+    setLoadedMessages(null);
+    setMessagesOffset(0);
+    setMessagesTotal(0);
+    setConversationError(null);
+    setConversationLoading(false);
+  }
+
+  async function handleRenameConversation(conversationId: string, newTitle: string) {
+    const updated = await apiClient.renameConversation(orgId, conversationId, newTitle);
+    setConversations((prev) =>
+      prev.map((c) => (c.id === updated.id ? { ...c, title: updated.title, updated_at: updated.updated_at } : c)),
+    );
+    if (activeConversationId === updated.id) {
+      setActiveConversationTitle(updated.title);
+    }
+  }
+
+  async function handleDeleteConversation(conversationId: string) {
+    await apiClient.deleteConversation(orgId, conversationId);
+    if (activeConversationId === conversationId) {
+      handleNewConversation();
+    }
+    const nextOffset =
+      conversations.length === 1 && conversationsOffset >= DEFAULT_CONVERSATION_PAGE_SIZE
+        ? conversationsOffset - DEFAULT_CONVERSATION_PAGE_SIZE
+        : conversationsOffset;
+    if (nextOffset === conversationsOffset) {
+      await loadConversations({ targetOffset: nextOffset });
+    } else {
+      setConversationsOffset(nextOffset);
+    }
+  }
+
+  function handleConversationPersisted(conversationId: string, title?: string | null) {
+    if (activeConversationId !== conversationId) {
+      setActiveConversationId(conversationId);
+    }
+    if (title) {
+      setActiveConversationTitle(title);
+    }
+    void loadConversations({ silent: true, targetOffset: 0 });
+    if (conversationsOffset !== 0) {
+      setConversationsOffset(0);
+    }
+  }
 
   // Track browser tab visibility so polling pauses immediately while hidden.
   useEffect(() => {
@@ -424,7 +605,62 @@ export function KnowledgeWorkspace({
         </button>
       </div>
 
-      <div className="mt-5 grid gap-6 xl:grid-cols-[minmax(0,1.08fr)_minmax(0,1fr)]">
+      <div className="mt-5 grid gap-4 lg:grid-cols-[260px_minmax(0,1fr)]">
+        <ConversationSidebar
+          conversations={conversations}
+          total={conversationsTotal}
+          offset={conversationsOffset}
+          loading={conversationsLoading}
+          error={conversationsError}
+          activeConversationId={activeConversationId}
+          busy={isChatStreaming}
+          onSelectConversation={handleSelectConversation}
+          onNewConversation={handleNewConversation}
+          onRenameConversation={handleRenameConversation}
+          onDeleteConversation={handleDeleteConversation}
+          onPageChange={setConversationsOffset}
+          onRetry={() => void loadConversations()}
+        />
+
+        <AskNexusPanel
+          organizationId={orgId}
+          organizationName={organization.name}
+          totalDocuments={askTotalDocs}
+          hasReadyDocuments={askHasReady}
+          hasActiveDocuments={askHasActive}
+          readyDocuments={knownReadyDocuments}
+          activeConversationId={activeConversationId}
+          activeConversationTitle={activeConversationTitle}
+          loadedMessages={loadedMessages}
+          conversationLoading={conversationLoading}
+          conversationError={conversationError}
+          conversationHasMore={messagesOffset + CONVERSATION_MESSAGES_PAGE_SIZE < messagesTotal}
+          conversationHasPrev={messagesOffset > 0}
+          onLoadMessagePage={(dir) => {
+            if (!activeConversationId) {
+              return;
+            }
+            const nextOffset =
+              dir === "prev"
+                ? Math.max(0, messagesOffset - CONVERSATION_MESSAGES_PAGE_SIZE)
+                : messagesOffset + CONVERSATION_MESSAGES_PAGE_SIZE;
+            void loadConversationDetail(activeConversationId, nextOffset);
+          }}
+          onRetryConversation={() => {
+            if (activeConversationId) {
+              void loadConversationDetail(activeConversationId, messagesOffset);
+            }
+          }}
+          onConversationPersisted={handleConversationPersisted}
+          onStreamingChange={setIsChatStreaming}
+          onOpenDocument={(docId, chunkId) => {
+            setSelectedChunkId(chunkId ?? null);
+            setSelectedDocumentId(docId);
+          }}
+        />
+      </div>
+
+      <div className="mt-6 border-t border-slate-800/80 pt-5">
         <div className="min-w-0 space-y-4">
           {canWrite ? (
             <div
@@ -718,19 +954,6 @@ export function KnowledgeWorkspace({
             </div>
           )}
         </div>
-
-        <AskNexusPanel
-          organizationId={orgId}
-          organizationName={organization.name}
-          totalDocuments={askTotalDocs}
-          hasReadyDocuments={askHasReady}
-          hasActiveDocuments={askHasActive}
-          readyDocuments={knownReadyDocuments}
-          onOpenDocument={(docId, chunkId) => {
-            setSelectedChunkId(chunkId ?? null);
-            setSelectedDocumentId(docId);
-          }}
-        />
       </div>
 
       {selectedDocumentId && (

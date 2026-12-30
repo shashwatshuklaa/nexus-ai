@@ -254,11 +254,64 @@ export interface DocumentChunkContextResponse {
 }
 
 export type RetrievalSource = "dense" | "lexical" | "both";
+export type MessageRole = "user" | "assistant";
+export type VerificationStatus =
+  | "not_applicable"
+  | "verified"
+  | "insufficient_evidence"
+  | "unverified";
+export type AskVerificationStatus = "verified" | "insufficient_evidence" | "unverified";
+export type MessageFeedback = "helpful" | "not_helpful";
+
+export interface ConversationSummaryResponse {
+  id: string;
+  organization_id: string;
+  user_id: string;
+  title: string;
+  message_count: number;
+  last_message_preview: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConversationListResponse {
+  items: ConversationSummaryResponse[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface ConversationMessageResponse {
+  id: string;
+  conversation_id: string;
+  role: MessageRole;
+  sequence_number: number;
+  content: string;
+  verification_status: VerificationStatus;
+  insufficient_evidence: boolean;
+  replaced: boolean;
+  citations: RagCitation[];
+  model: string | null;
+  retrieved_count: number | null;
+  feedback: MessageFeedback | null;
+  feedback_updated_at: string | null;
+  created_at: string;
+}
+
+export interface ConversationDetailResponse {
+  conversation: ConversationSummaryResponse;
+  items: ConversationMessageResponse[];
+  total: number;
+  limit: number;
+  offset: number;
+}
 
 export interface RagQueryPayload {
   question: string;
   top_k?: number;
   document_ids?: string[];
+  conversation_id?: string;
+  client_request_id?: string;
 }
 
 export interface RagRetrievedChunk {
@@ -304,8 +357,16 @@ export interface RagAskResponse {
   citations: RagCitation[];
   insufficient_evidence: boolean;
   verified?: boolean;
+  verification_status?: AskVerificationStatus;
+  replaced?: boolean;
   model: string;
   retrieved_count: number;
+  conversation_id?: string | null;
+  conversation_title?: string | null;
+  user_message_id?: string | null;
+  assistant_message_id?: string | null;
+  persisted?: boolean;
+  persistence_error?: string | null;
 }
 
 export interface RagStreamSourceCandidate {
@@ -331,6 +392,7 @@ export interface RagStreamMetaEvent {
   model: string;
   retrieved_count: number;
   sources: RagStreamSourceCandidate[];
+  conversation_id?: string | null;
 }
 
 export interface RagStreamFinalEvent {
@@ -339,9 +401,16 @@ export interface RagStreamFinalEvent {
   citations: RagCitation[];
   insufficient_evidence: boolean;
   verified: boolean;
+  verification_status?: AskVerificationStatus;
   replaced: boolean;
   model: string;
   retrieved_count: number;
+  conversation_id?: string | null;
+  conversation_title?: string | null;
+  user_message_id?: string | null;
+  assistant_message_id?: string | null;
+  persisted?: boolean;
+  persistence_error?: string | null;
 }
 
 export interface RagStreamErrorEvent {

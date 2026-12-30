@@ -7,12 +7,16 @@ import {
   formatKnowledgeApiError,
   formatRankSummary,
   formatRetrievalSourceLabel,
+  generateClientRequestId,
   MAX_RAG_QUESTION_CHARS,
   shouldSubmitQuestionKey,
   validateRagQuestion,
 } from "../state/knowledgeHelpers.ts";
 import type {
+  AskVerificationStatus,
+  ConversationMessageResponse,
   DocumentSummaryResponse,
+  MessageFeedback,
   RagCitation,
   RagRetrievedChunk,
   RagStreamEvent,
@@ -26,6 +30,7 @@ type StreamState = "connecting" | "streaming" | "verifying" | "complete" | "canc
 
 interface AskMessage {
   id: string;
+  persistedId?: string | null;
   role: "user" | "assistant";
   text: string;
   streamState?: StreamState;
@@ -33,7 +38,11 @@ interface AskMessage {
   citations?: RagCitation[];
   insufficientEvidence?: boolean;
   verified?: boolean;
+  verificationStatus?: AskVerificationStatus | "not_applicable";
   replaced?: boolean;
+  persisted?: boolean;
+  persistenceError?: string | null;
+  feedback?: MessageFeedback | null;
   model?: string;
   retrievedCount?: number;
   error?: { message: string; requestId: string | null };
@@ -53,7 +62,38 @@ interface AskNexusPanelProps {
   hasReadyDocuments: boolean;
   hasActiveDocuments: boolean;
   readyDocuments: ReadonlyArray<Pick<DocumentSummaryResponse, "id" | "original_filename">>;
+  activeConversationId: string | null;
+  activeConversationTitle: string | null;
+  loadedMessages: ReadonlyArray<ConversationMessageResponse> | null;
+  conversationLoading: boolean;
+  conversationError: { message: string; requestId: string | null } | null;
+  conversationHasMore: boolean;
+  conversationHasPrev: boolean;
+  onLoadMessagePage: (direction: "prev" | "next") => void;
+  onRetryConversation: () => void;
+  onConversationPersisted: (conversationId: string, title?: string | null) => void;
+  onStreamingChange: (streaming: boolean) => void;
   onOpenDocument: (documentId: string, chunkId?: string) => void;
+}
+
+function mapPersistedMessage(msg: ConversationMessageResponse): AskMessage {
+  return {
+    id: `persisted-${msg.id}`,
+    persistedId: msg.id,
+    role: msg.role,
+    text: msg.content,
+    streamState: "complete",
+    citations: msg.citations,
+    insufficientEvidence: msg.insufficient_evidence,
+    verified: msg.verification_status === "verified",
+    verificationStatus: msg.verification_status,
+    replaced: msg.replaced,
+    persisted: true,
+    persistenceError: null,
+    feedback: msg.feedback,
+    model: msg.model ?? undefined,
+    retrievedCount: msg.retrieved_count ?? undefined,
+  };
 }
 
 function getSourceBadgeClass(source?: "dense" | "lexical" | "both" | null): string {
@@ -75,6 +115,17 @@ export function AskNexusPanel({
   hasReadyDocuments,
   hasActiveDocuments,
   readyDocuments,
+  activeConversationId,
+  activeConversationTitle,
+  loadedMessages,
+  conversationLoading,
+  conversationError,
+  conversationHasMore,
+  conversationHasPrev,
+  onLoadMessagePage,
+  onRetryConversation,
+  onConversationPersisted,
+  onStreamingChange,
   onOpenDocument,
 }: AskNexusPanelProps) {
   const [mode, setMode] = useState<RagMode>("ask");
@@ -85,12 +136,30 @@ export function AskNexusPanel({
   const [lastSearch, setLastSearch] = useState<SearchResultEntry | null>(null);
   const [selectedScopeIds, setSelectedScopeIds] = useState<string[]>([]);
   const [scopeExpanded, setScopeExpanded] = useState(false);
+  const [feedbackBusyId, setFeedbackBusyId] = useState<string | null>(null);
+  const [feedbackError, setFeedbackError] = useState<string | null>(null);
 
   const inFlightControllerRef = useRef<AbortController | null>(null);
   const activeStreamMsgIdRef = useRef<string | null>(null);
   const staleGuardRef = useRef(createStaleGuard());
   const messageCounterRef = useRef(0);
   const endOfListRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    onStreamingChange(isSubmitting);
+  }, [isSubmitting, onStreamingChange]);
+
+  useEffect(() => {
+    if (loadedMessages === null) {
+      if (activeConversationId === null && !isSubmitting) {
+        setMessages([]);
+        setFeedbackError(null);
+      }
+      return;
+    }
+    setMessages(loadedMessages.map(mapPersistedMessage));
+    setFeedbackError(null);
+  }, [loadedMessages, activeConversationId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const validReadyIds = useMemo(
     () => new Set(readyDocuments.map((doc) => doc.id)),
@@ -208,7 +277,9 @@ export function AskNexusPanel({
 
     const userMsgId = nextId("user");
     const assistantMsgId = nextId("assistant");
+    const clientRequestId = generateClientRequestId();
     activeStreamMsgIdRef.current = assistantMsgId;
+    setFeedbackError(null);
     setMessages((prev) => [
       ...prev,
       { id: userMsgId, role: "user", text: submittedText },
@@ -262,17 +333,34 @@ export function AskNexusPanel({
           break;
         case "final":
           sawFinal = true;
-          updateAssistantMessage(assistantMsgId, (msg) => ({
-            ...msg,
-            text: evt.data.answer,
-            citations: evt.data.citations,
-            insufficientEvidence: evt.data.insufficient_evidence,
-            verified: evt.data.verified,
-            replaced: evt.data.replaced,
-            model: evt.data.model,
-            retrievedCount: evt.data.retrieved_count,
-            streamState: "complete",
-          }));
+          setMessages((prev) =>
+            prev.map((msg) => {
+              if (msg.id === userMsgId && evt.data.user_message_id) {
+                return { ...msg, persistedId: evt.data.user_message_id, persisted: evt.data.persisted };
+              }
+              if (msg.id === assistantMsgId) {
+                return {
+                  ...msg,
+                  persistedId: evt.data.assistant_message_id ?? null,
+                  text: evt.data.answer,
+                  citations: evt.data.citations,
+                  insufficientEvidence: evt.data.insufficient_evidence,
+                  verified: evt.data.verified,
+                  verificationStatus: evt.data.verification_status,
+                  replaced: evt.data.replaced,
+                  persisted: evt.data.persisted ?? false,
+                  persistenceError: evt.data.persistence_error ?? null,
+                  model: evt.data.model,
+                  retrievedCount: evt.data.retrieved_count,
+                  streamState: "complete",
+                };
+              }
+              return msg;
+            }),
+          );
+          if (evt.data.persisted && evt.data.conversation_id) {
+            onConversationPersisted(evt.data.conversation_id, evt.data.conversation_title);
+          }
           break;
         case "error":
           sawError = true;
@@ -322,7 +410,12 @@ export function AskNexusPanel({
     try {
       await apiClient.streamAskKnowledge(
         organizationId,
-        { question: submittedText, document_ids: scopedDocIds },
+        {
+          question: submittedText,
+          document_ids: scopedDocIds,
+          conversation_id: activeConversationId ?? undefined,
+          client_request_id: clientRequestId,
+        },
         handleStreamEvent,
         controller.signal,
       );
@@ -382,9 +475,37 @@ export function AskNexusPanel({
     }
   }
 
+  async function handleFeedback(msg: AskMessage, choice: MessageFeedback) {
+    if (!activeConversationId || !msg.persistedId || feedbackBusyId) {
+      return;
+    }
+    const nextFeedback: MessageFeedback | null = msg.feedback === choice ? null : choice;
+    setFeedbackBusyId(msg.persistedId);
+    setFeedbackError(null);
+    try {
+      const updated = await apiClient.setMessageFeedback(
+        organizationId,
+        activeConversationId,
+        msg.persistedId,
+        nextFeedback,
+      );
+      setMessages((prev) =>
+        prev.map((item) =>
+          item.persistedId === updated.id ? { ...item, feedback: updated.feedback } : item,
+        ),
+      );
+    } catch (err) {
+      const formatted = formatKnowledgeApiError(err, "Unable to save feedback.");
+      setFeedbackError(formatted.message);
+    } finally {
+      setFeedbackBusyId(null);
+    }
+  }
+
   function handleClear() {
     if (mode === "ask") {
       setMessages([]);
+      setFeedbackError(null);
     } else {
       setLastSearch(null);
     }
@@ -397,10 +518,13 @@ export function AskNexusPanel({
   return (
     <div className="flex h-full min-h-[480px] flex-col rounded-2xl border border-slate-800/90 bg-slate-950/50 p-4">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
-        <div>
-          <h3 className="text-sm font-semibold text-white">Ask Nexus</h3>
+        <div className="min-w-0">
+          <h3 className="truncate text-sm font-semibold text-white">
+            {mode === "ask" && activeConversationTitle ? activeConversationTitle : "Ask Nexus"}
+          </h3>
           <p className="text-xs text-slate-400">
             Streaming grounded answers for <span className="text-slate-200">{organizationName}</span>
+            {activeConversationId && mode === "ask" ? " · Private thread" : ""}
           </p>
         </div>
 
@@ -523,8 +647,39 @@ export function AskNexusPanel({
       )}
 
       <div className="mt-3 flex-1 space-y-3 overflow-y-auto pr-1" aria-live="polite">
+        {feedbackError && mode === "ask" && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200"
+          >
+            {feedbackError}
+          </div>
+        )}
         {mode === "ask" ? (
-          messages.length === 0 ? (
+          conversationLoading ? (
+            <div className="flex h-full min-h-[220px] items-center justify-center text-xs text-slate-400">
+              Loading conversation history...
+            </div>
+          ) : conversationError ? (
+            <div
+              role="alert"
+              className="space-y-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-200"
+            >
+              <p>{conversationError.message}</p>
+              {conversationError.requestId && (
+                <p className="font-mono text-[10px] text-rose-300/80">
+                  Request ID: {conversationError.requestId}
+                </p>
+              )}
+              <button
+                type="button"
+                onClick={onRetryConversation}
+                className="cursor-pointer rounded-md border border-rose-400/40 px-2.5 py-1 text-[11px] font-medium text-rose-100 hover:bg-rose-500/20"
+              >
+                Retry
+              </button>
+            </div>
+          ) : messages.length === 0 ? (
             <div className="flex h-full min-h-[220px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-900/30 px-6 py-8 text-center">
               <p className="text-sm font-medium text-slate-200">
                 {totalDocuments === 0
@@ -546,7 +701,31 @@ export function AskNexusPanel({
               </p>
             </div>
           ) : (
-            messages.map((msg) => {
+            <>
+              {(conversationHasPrev || conversationHasMore) && (
+                <div className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-900/50 px-3 py-1.5 text-[10px] text-slate-400">
+                  <span>Showing a page of saved messages</span>
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      disabled={!conversationHasPrev || isSubmitting}
+                      onClick={() => onLoadMessagePage("prev")}
+                      className="cursor-pointer rounded border border-slate-700 px-2 py-0.5 text-slate-200 disabled:opacity-40"
+                    >
+                      Earlier
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!conversationHasMore || isSubmitting}
+                      onClick={() => onLoadMessagePage("next")}
+                      className="cursor-pointer rounded border border-slate-700 px-2 py-0.5 text-slate-200 disabled:opacity-40"
+                    >
+                      Newer
+                    </button>
+                  </div>
+                </div>
+              )}
+              {messages.map((msg) => {
               if (msg.role === "user") {
                 return (
                   <div key={msg.id} className="flex justify-end">
@@ -646,6 +825,15 @@ export function AskNexusPanel({
                     <p className="mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[10px] text-amber-200">
                       Draft response was replaced because it did not pass server-side citation
                       verification.
+                    </p>
+                  )}
+                  {msg.streamState === "complete" && msg.persisted === false && (
+                    <p
+                      role="alert"
+                      className="mb-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[10px] text-amber-200"
+                    >
+                      {msg.persistenceError ||
+                        "This response was not saved to conversation history."}
                     </p>
                   )}
 
@@ -775,9 +963,45 @@ export function AskNexusPanel({
                         </p>
                       </div>
                     )}
+
+                  {msg.streamState === "complete" &&
+                    msg.persisted &&
+                    msg.persistedId &&
+                    activeConversationId && (
+                      <div className="mt-2.5 flex items-center justify-end gap-1.5 border-t border-slate-800/60 pt-2">
+                        <span className="mr-1 text-[10px] text-slate-500">Was this helpful?</span>
+                        <button
+                          type="button"
+                          aria-pressed={msg.feedback === "helpful"}
+                          disabled={feedbackBusyId === msg.persistedId}
+                          onClick={() => void handleFeedback(msg, "helpful")}
+                          className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                            msg.feedback === "helpful"
+                              ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-200"
+                              : "border-slate-700/80 bg-slate-950/60 text-slate-400 hover:border-slate-600 hover:text-slate-200"
+                          }`}
+                        >
+                          Helpful
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={msg.feedback === "not_helpful"}
+                          disabled={feedbackBusyId === msg.persistedId}
+                          onClick={() => void handleFeedback(msg, "not_helpful")}
+                          className={`cursor-pointer rounded border px-2 py-0.5 text-[10px] transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                            msg.feedback === "not_helpful"
+                              ? "border-rose-500/50 bg-rose-500/20 text-rose-200"
+                              : "border-slate-700/80 bg-slate-950/60 text-slate-400 hover:border-slate-600 hover:text-slate-200"
+                          }`}
+                        >
+                          Not helpful
+                        </button>
+                      </div>
+                    )}
                 </div>
               );
-            })
+            })}
+            </>
           )
         ) : lastSearch === null ? (
           <div className="flex h-full min-h-[220px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-900/30 px-6 py-8 text-center">

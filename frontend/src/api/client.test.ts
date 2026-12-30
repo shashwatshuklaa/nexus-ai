@@ -702,4 +702,38 @@ describe("api client", () => {
       },
     );
   });
+
+  it("calls private conversation CRUD and assistant-message feedback APIs", async () => {
+    const calls: Array<{ method: string; url: string; body: unknown }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      calls.push({
+        method: init?.method ?? "GET",
+        url: String(input),
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      return jsonResponse({ ok: true });
+    };
+
+    const client = createApiClient("", mockFetch, { locks: null });
+    client.setAccessToken("tok");
+    await client.createConversation("org-1", { title: "Policy Q&A" });
+    await client.listConversations("org-1", { limit: 20, offset: 0 });
+    await client.getConversationDetail("org-1", "c1", { limit: 50, offset: 0 });
+    await client.renameConversation("org-1", "c1", "Updated Title");
+    await client.setMessageFeedback("org-1", "c1", "m2", "helpful");
+    await client.deleteConversation("org-1", "c1");
+
+    assert.deepEqual(
+      calls.map((c) => `${c.method} ${c.url}`),
+      [
+        "POST /api/v1/organizations/org-1/conversations",
+        "GET /api/v1/organizations/org-1/conversations?limit=20&offset=0",
+        "GET /api/v1/organizations/org-1/conversations/c1?limit=50&offset=0",
+        "PATCH /api/v1/organizations/org-1/conversations/c1",
+        "PUT /api/v1/organizations/org-1/conversations/c1/messages/m2/feedback",
+        "DELETE /api/v1/organizations/org-1/conversations/c1",
+      ],
+    );
+    assert.deepEqual(calls[4].body, { feedback: "helpful" });
+  });
 });

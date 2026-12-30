@@ -2,14 +2,15 @@
 
 **Nexus AI** is a local-first, multi-tenant enterprise AI knowledge assistant built around Retrieval-Augmented Generation (RAG) with PostgreSQL (`pgvector` + GIN full-text search) and local Ollama models — zero paid APIs, zero Redis, CPU-friendly.
 
-This repository implements **Milestones 1–4**, **Milestone 5A**, and **Milestone 5B** (Document Inspection, Safe Downloads, Hybrid Retrieval Improvements & Streaming RAG):
+This repository implements **Milestones 1–4** and **Milestones 5A–5C** (Persistent Conversations, Multi-Turn Context & Workspace Navigation):
 
 - **M1:** FastAPI + React/TypeScript/Vite/Tailwind foundation and local Ollama connectivity.
 - **M2 + Security Remediation 1–2:** PostgreSQL 16 + Alembic, Argon2id auth, short-lived JWTs (`iss`/`aud`), atomic refresh rotation with absolute family lifetime and replay detection, CSRF protection, bounded LRU rate limiting, consent-based organization invitations, separated RBAC, and multi-tab auth synchronization.
 - **M3 (3A–3E):** `pgvector/pgvector:pg16` schema, safe local UUID filesystem storage, streaming validation, isolated PDF/DOCX/TXT/MD extraction & chunking, PostgreSQL job queue worker (`SKIP LOCKED`), tenant-scoped vector retrieval + grounded citations, and React Knowledge Workspace / Ask Nexus UI.
 - **M4 (4A–4D):** Ingestion concurrency hardening & composite tenant FKs (`0005`), subprocess parser resource limits, worker lease renewal & recovery, `reconcile-storage`, paired backups/restore (`app.backup`), RAG evaluation harness & hybrid FTS+RRF (`0006`) with `nomic-embed-text` task prefixes & `app.ops reindex`, structured correlation logging, lightweight metrics, readiness probe, visibility-aware polling, Playwright browser E2E tests, and updated documentation.
 - **M5A:** Safe generation-based non-destructive reindexing (`0007`) + `cleanup-generations`, persisted worker heartbeats + admin-only `GET /api/v1/organizations/{id}/ops/health`, pgvector version guard for `hnsw.iterative_scan`, bounded Ollama concurrency limiters, extraction-phase background lease-renewal thread, streaming backup archiving + optional `gpg`/`age` encryption (`format_version = 2`) + safe `prune` retention, GitHub Actions CI (`.github/workflows/ci.yml`), production Dockerfiles + `docker-compose.prod.yml` + Caddy/Nginx proxy templates, `vite preview` production-build E2E, and version alignment (`0.2.0`).
-- **M5B (current):** Paginated active-generation document chunk inspection & adjacent context APIs, FD-safe original-document downloads (`O_NOFOLLOW` + `fstat`, RFC 5987 `attachment`, `nosniff`, `noopen`), retrieval provenance & rank metadata (`dense`/`lexical`/`both`), optional anti-oracle `document_ids` scoping, hybrid-aware sufficiency gating for exact identifier/code matches, eval-vs-production FTS alignment (`section_title + content`), SSE streaming RAG (`POST .../rag/ask/stream`) with mandatory citation validation before `final`, streaming cancellation releasing Ollama concurrency slots, pure-React `SafeMarkdown` renderer, Document Detail Overview/Chunks tabs + Download Original, and Ask Nexus streaming UI with citation excerpts, document scope selector, and Stop/Cancel control.
+- **M5B:** Paginated active-generation document chunk inspection & adjacent context APIs, FD-safe original-document downloads (`O_NOFOLLOW` + `fstat`, RFC 5987 `attachment`, `nosniff`, `noopen`), retrieval provenance & rank metadata (`dense`/`lexical`/`both`), optional anti-oracle `document_ids` scoping, hybrid-aware sufficiency gating for exact identifier/code matches, eval-vs-production FTS alignment (`section_title + content`), SSE streaming RAG (`POST .../rag/ask/stream`) with mandatory citation validation before `final`, streaming cancellation releasing Ollama concurrency slots, pure-React `SafeMarkdown` renderer, Document Detail Overview/Chunks tabs + Download Original, and Ask Nexus streaming UI with citation excerpts, document scope selector, and Stop/Cancel control.
+- **M5C (current):** Private per-`(organization_id, user_id)` persistent conversations & messages (`0008_conversations_messages.py`) with composite `(conversation_id, organization_id, user_id)` FK, deterministic `sequence_number` ordering, `client_request_id` idempotency, atomic post-validation persistence for `/rag/ask` and `/rag/ask/stream` (zero saved partial drafts/errors/cancellations; honest `persistence_error` reporting), bounded & sanitized `<conversation_history>` multi-turn context, owner-only `helpful`/`not_helpful` assistant-message feedback, responsive `ConversationSidebar` workspace navigation (create, load, inline rename, delete confirm, org-switch reset), and deleted-source graceful handling.
 
 ---
 
@@ -109,7 +110,7 @@ Key variable groups (complete exact list in [.env.example](.env.example)):
 | **Rate Limiting** | `NEXUS_AUTH_RATE_LIMIT_ENABLED`, `NEXUS_AUTH_RATE_LIMIT_MAX_REQUESTS` (`20`), `NEXUS_AUTH_LOGIN_ACCOUNT_MAX_REQUESTS` (`10`), `NEXUS_AUTH_RATE_LIMIT_WINDOW_SECONDS` (`60`), `NEXUS_AUTH_RATE_LIMIT_MAX_KEYS` (`10000`) |
 | **Ollama** | `NEXUS_OLLAMA_BASE_URL` (`http://127.0.0.1:11434`), `NEXUS_OLLAMA_TIMEOUT_SECONDS` (`3.0`), `NEXUS_OLLAMA_EMBED_MODEL` (`nomic-embed-text`), `NEXUS_OLLAMA_CHAT_MODEL` (`qwen2.5:1.5b`), `NEXUS_OLLAMA_EMBED_DIMENSION` (`768`), `NEXUS_OLLAMA_RAG_TIMEOUT_SECONDS` (`60.0`), `NEXUS_OLLAMA_MAX_CONCURRENT_EMBED_REQUESTS` (`2`), `NEXUS_OLLAMA_MAX_CONCURRENT_CHAT_REQUESTS` (`2`), `NEXUS_OLLAMA_CONCURRENCY_ACQUIRE_TIMEOUT_SECONDS` (`5.0`) |
 | **Uploads & Chunking** | `NEXUS_DOCUMENT_STORAGE_DIR` (`../data/uploads`), `NEXUS_DOCUMENT_MAX_UPLOAD_BYTES` (`10485760`), `NEXUS_DOCUMENT_MAX_PDF_PAGES` (`200`), `NEXUS_DOCUMENT_MAX_DOCX_UNCOMPRESSED_BYTES` (`52428800`), `NEXUS_DOCUMENT_MAX_EXTRACTED_CHARS` (`500000`), `NEXUS_CHUNK_SIZE_CHARS` (`1000`), `NEXUS_CHUNK_OVERLAP_CHARS` (`150`), `NEXUS_DOCUMENT_MAX_CHUNKS` (`2000`) |
-| **Hybrid RAG & Prefixes** | `NEXUS_RAG_TOP_K_DEFAULT` (`3`), `NEXUS_RAG_TOP_K_MAX` (`10`), `NEXUS_RAG_MAX_CONTEXT_CHARS` (`8000`), `NEXUS_RAG_MIN_SIMILARITY` (`0.55`), `NEXUS_RAG_HYBRID_ENABLED` (`true`), `NEXUS_RAG_RRF_K` (`60`), `NEXUS_RAG_HYBRID_LEXICAL_MIN_SCORE` (`0.1`), `NEXUS_RAG_HYBRID_LEXICAL_MIN_SIMILARITY` (`0.35`), `NEXUS_EMBED_PREFIX_DOCUMENT` (`"search_document: "`), `NEXUS_EMBED_PREFIX_QUERY` (`"search_query: "`) |
+| **Hybrid RAG & Prefixes** | `NEXUS_RAG_TOP_K_DEFAULT` (`3`), `NEXUS_RAG_TOP_K_MAX` (`10`), `NEXUS_RAG_MAX_CONTEXT_CHARS` (`8000`), `NEXUS_RAG_MIN_SIMILARITY` (`0.55`), `NEXUS_RAG_HYBRID_ENABLED` (`true`), `NEXUS_RAG_RRF_K` (`60`), `NEXUS_RAG_HYBRID_LEXICAL_MIN_SCORE` (`0.1`), `NEXUS_RAG_HYBRID_LEXICAL_MIN_SIMILARITY` (`0.35`), `NEXUS_RAG_HISTORY_MAX_MESSAGES` (`6`), `NEXUS_RAG_HISTORY_MAX_CHARS` (`2400`), `NEXUS_EMBED_PREFIX_DOCUMENT` (`"search_document: "`), `NEXUS_EMBED_PREFIX_QUERY` (`"search_query: "`) |
 | **Worker** | `NEXUS_WORKER_POLL_INTERVAL_SECONDS` (`1.5`), `NEXUS_WORKER_LEASE_SECONDS` (`300`, min `30`), `NEXUS_WORKER_MAX_ATTEMPTS` (`3`), `NEXUS_WORKER_HEARTBEAT_INTERVAL_SECONDS` (`15.0`), `NEXUS_WORKER_STALE_AFTER_SECONDS` (`90`, `>= 2×` heartbeat interval) |
 | **Backup Encryption & Retention** | `NEXUS_BACKUP_ENCRYPTION` (`none` \| `gpg` \| `age`), `NEXUS_BACKUP_GPG_RECIPIENT`, `NEXUS_BACKUP_AGE_RECIPIENT`, `NEXUS_BACKUP_RETENTION_KEEP_LAST` (`5`), `NEXUS_BACKUP_RETENTION_MAX_AGE_DAYS` (unset) |
 | **Frontend** | `VITE_API_BASE_URL` (empty in dev to use Vite `/api` proxy) |
@@ -120,7 +121,7 @@ Never commit `.env` or real secrets.
 
 ## Running Locally
 
-### 1. Start PostgreSQL (`pgvector/pgvector:pg16`) & Apply Migrations (`0001`–`0007`)
+### 1. Start PostgreSQL (`pgvector/pgvector:pg16`) & Apply Migrations (`0001`–`0008`)
 
 ```bash
 docker compose up -d postgres
@@ -199,6 +200,23 @@ All endpoints enforce organization membership and `Permission.KNOWLEDGE_READ` (`
   - `error`: sanitized mid-stream error (followed by `done` with `ok: false`; never emits `final`).
   - `cancelled`: emitted on client disconnect (sets `cancel_event`, stops producer thread, closes HTTP socket, releases Ollama concurrency slot).
   - `done`: terminal marker (`{"ok": true | false}`).
+
+---
+
+## Persistent Private Conversations, Multi-Turn Context & Feedback (M5C)
+
+Conversations are **private per `(organization_id, user_id)`** — they are **not** organization-shared. Even organization `admin` members cannot view, rename, delete, query with, or submit feedback on another user's conversations (uniform `404 conversation_not_found`).
+
+- `POST /api/v1/organizations/{organization_id}/conversations` — create a private conversation (`title` optional, defaults to `"New conversation"`).
+- `GET /api/v1/organizations/{organization_id}/conversations?limit=20&offset=0` — list current user's conversations in the organization (`limit` `1..50`, ordered by `updated_at DESC, id DESC`).
+- `GET /api/v1/organizations/{organization_id}/conversations/{conversation_id}?limit=50&offset=0` — retrieve conversation metadata and deterministically ordered paginated messages (`sequence_number ASC`, `limit` `1..100`).
+- `PATCH /api/v1/organizations/{organization_id}/conversations/{conversation_id}` — rename owned conversation (`1..160` trimmed chars).
+- `DELETE /api/v1/organizations/{organization_id}/conversations/{conversation_id}` — delete owned conversation and cascade all messages.
+- `PUT /api/v1/organizations/{organization_id}/conversations/{conversation_id}/messages/{message_id}/feedback` — set, update, or clear owner-only feedback (`"helpful"`, `"not_helpful"`, or `null`) on **assistant** messages only (`422 invalid_feedback_target` on user messages).
+
+No raw message-insert endpoint exists; messages are added **only** atomically inside `/rag/ask` and `/rag/ask/stream` after citation validation succeeds. Optional `conversation_id` and `client_request_id` support multi-turn continuation and idempotent retries for **both** first-turn creation (scoped uniquely per `(organization_id, user_id, creation_request_id)`) and follow-up turns (`UNIQUE(conversation_id, client_request_id, role)`). Cancelled streams and mid-stream errors persist nothing; DB persistence failures after generation return `persisted: false` with a sanitized `persistence_error`.
+
+Bounded multi-turn context (`NEXUS_RAG_HISTORY_MAX_MESSAGES=6`, `NEXUS_RAG_HISTORY_MAX_CHARS=2400`) includes only verified, non-replaced `(user, assistant)` pairs (excluding unverified/replaced replies, their paired user prompt, and insufficient-evidence refusals) inside a separate XML-escaped, citation-neutralized `<conversation_history>` block that is never treated as authoritative source evidence.
 
 ---
 
@@ -372,8 +390,8 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
 
 | Status | Capabilities |
 |---|---|
-| **Implemented (M1–M4, M5A–M5B)** | Multi-tenant Argon2/JWT/CSRF/RBAC auth, consent-based invitations, safe uploads & isolated parsing, pgvector HNSW (with version guard) + GIN FTS hybrid RRF, grounded citations & offline eval harness (aligned with production FTS), safe generation-based reindex (`0007`), persisted worker heartbeats + admin-only `ops/health`, bounded Ollama concurrency, extraction-phase lease renewal, streaming paired backups (+ optional `gpg`/`age` encryption & safe `prune`), GitHub Actions CI, single-host Docker Compose + Caddy/Nginx templates, `vite preview` production-build E2E, active-generation chunk inspection & adjacent context APIs, FD-safe original-document downloads, retrieval provenance & anti-oracle `document_ids` scoping, hybrid-aware sufficiency gating, SSE streaming RAG with pre-`final` citation validation & cancellation, `SafeMarkdown`, and Ask Nexus streaming UI. |
-| **Deferred (M5C–M5E+)** | Persistent conversations & navigation shell, immutable `audit_logs`, SMTP/Mailpit email verification & prod invite delivery, org rename/member suspend/confirm UI, tags/collections/bulk upload/filename search, modal focus traps, document versioning, OCR, PostgreSQL RLS, Redis multi-replica rate limits/metrics. |
+| **Implemented (M1–M4, M5A–M5C)** | Multi-tenant Argon2/JWT/CSRF/RBAC auth, consent-based invitations, safe uploads & isolated parsing, pgvector HNSW (with version guard) + GIN FTS hybrid RRF, grounded citations & offline eval harness (aligned with production FTS), safe generation-based reindex (`0007`), persisted worker heartbeats + admin-only `ops/health`, bounded Ollama concurrency, extraction-phase lease renewal, streaming paired backups (+ optional `gpg`/`age` encryption & safe `prune`), GitHub Actions CI, single-host Docker Compose + Caddy/Nginx templates, `vite preview` production-build E2E, active-generation chunk inspection & adjacent context APIs, FD-safe original-document downloads, retrieval provenance & anti-oracle `document_ids` scoping, hybrid-aware sufficiency gating, SSE streaming RAG with pre-`final` citation validation & cancellation, `SafeMarkdown`, Ask Nexus streaming UI, private persistent conversations & messages (`0008`), atomic post-validation persistence with `client_request_id` idempotency, bounded sanitized `<conversation_history>` multi-turn context, owner-only assistant feedback, and responsive `ConversationSidebar` navigation. |
+| **Deferred (M5D–M5E+)** | Immutable `audit_logs`, SMTP/Mailpit email verification & prod invite delivery, org rename/member suspend/confirm UI, tags/collections/bulk upload/filename search, modal focus traps, document versioning, OCR, PostgreSQL RLS, Redis multi-replica rate limits/metrics, explicit conversation sharing. |
 
 ---
 

@@ -151,6 +151,8 @@ class Settings(BaseSettings):
     rag_rrf_k: int = Field(default=60, ge=1, le=500)
     rag_hybrid_lexical_min_score: float = Field(default=0.1, ge=0.0, le=100.0)
     rag_hybrid_lexical_min_similarity: float = Field(default=0.35, ge=-1.0, le=1.0)
+    rag_history_max_messages: int = Field(default=6, ge=0, le=20)
+    rag_history_max_chars: int = Field(default=2400, ge=0, le=20_000)
     # Asymmetric task prefixes calibrated for `nomic-embed-text`. Changing these requires
     # running `python -m app.ops reindex --apply` for existing corpora.
     embed_prefix_document: str = "search_document: "

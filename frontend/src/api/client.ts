@@ -7,6 +7,10 @@ import {
 import type {
   ApiErrorEnvelope,
   AuthSessionResponse,
+  ConversationDetailResponse,
+  ConversationListResponse,
+  ConversationMessageResponse,
+  ConversationSummaryResponse,
   CurrentUserResponse,
   DatabaseStatusResponse,
   DocumentChunkContextResponse,
@@ -22,6 +26,7 @@ import type {
   InvitationSummaryResponse,
   LoginPayload,
   MembershipStatus,
+  MessageFeedback,
   OllamaStatusResponse,
   OrganizationMemberResponse,
   OrganizationResponse,
@@ -156,7 +161,7 @@ function getDefaultBaseUrl(): string {
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   signal?: AbortSignal;
   auth?: boolean;
@@ -1022,6 +1027,84 @@ export function createApiClient(
           // Ignore already-released reader errors safely.
         }
       }
+    },
+
+    // Private per-(organization_id, user_id) persistent conversations & feedback
+    createConversation(
+      organizationId: string,
+      payload: { title?: string } = {},
+    ): Promise<ConversationSummaryResponse> {
+      return requestJson<ConversationSummaryResponse>(
+        `/api/v1/organizations/${organizationId}/conversations`,
+        { method: "POST", body: payload, auth: true },
+      );
+    },
+    listConversations(
+      organizationId: string,
+      params: { limit?: number; offset?: number } = {},
+      signal?: AbortSignal,
+    ): Promise<ConversationListResponse> {
+      const query = new URLSearchParams();
+      if (params.limit !== undefined) {
+        query.set("limit", String(params.limit));
+      }
+      if (params.offset !== undefined) {
+        query.set("offset", String(params.offset));
+      }
+      const qs = query.toString();
+      return requestJson<ConversationListResponse>(
+        `/api/v1/organizations/${organizationId}/conversations${qs ? `?${qs}` : ""}`,
+        { auth: true, signal },
+      );
+    },
+    getConversationDetail(
+      organizationId: string,
+      conversationId: string,
+      params: { limit?: number; offset?: number } = {},
+      signal?: AbortSignal,
+    ): Promise<ConversationDetailResponse> {
+      const query = new URLSearchParams();
+      if (params.limit !== undefined) {
+        query.set("limit", String(params.limit));
+      }
+      if (params.offset !== undefined) {
+        query.set("offset", String(params.offset));
+      }
+      const qs = query.toString();
+      return requestJson<ConversationDetailResponse>(
+        `/api/v1/organizations/${organizationId}/conversations/${conversationId}${qs ? `?${qs}` : ""}`,
+        { auth: true, signal },
+      );
+    },
+    renameConversation(
+      organizationId: string,
+      conversationId: string,
+      title: string,
+    ): Promise<ConversationSummaryResponse> {
+      return requestJson<ConversationSummaryResponse>(
+        `/api/v1/organizations/${organizationId}/conversations/${conversationId}`,
+        { method: "PATCH", body: { title }, auth: true },
+      );
+    },
+    deleteConversation(
+      organizationId: string,
+      conversationId: string,
+    ): Promise<{ message: string }> {
+      return requestJson<{ message: string }>(
+        `/api/v1/organizations/${organizationId}/conversations/${conversationId}`,
+        { method: "DELETE", auth: true },
+      );
+    },
+    setMessageFeedback(
+      organizationId: string,
+      conversationId: string,
+      messageId: string,
+      feedback: MessageFeedback | null,
+    ): Promise<ConversationMessageResponse> {
+      return requestJson<ConversationMessageResponse>(
+        `/api/v1/organizations/${organizationId}/conversations/${conversationId}/messages/${messageId}/feedback`,
+        { method: "PUT", body: { feedback }, auth: true },
+      );
     },
   };
 }

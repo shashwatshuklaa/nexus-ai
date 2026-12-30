@@ -7,6 +7,7 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -63,6 +64,11 @@ class Organization(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+    conversations: Mapped[list["Conversation"]] = relationship(
+        back_populates="organization",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
 
 class User(Base):
@@ -98,6 +104,11 @@ class User(Base):
         passive_deletes=True,
     )
     refresh_tokens: Mapped[list["RefreshToken"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    conversations: Mapped[list["Conversation"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -526,3 +537,165 @@ class WorkerHeartbeat(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
     )
+
+
+class Conversation(Base):
+    """Private user-owned RAG conversation scoped strictly to `(organization_id, user_id)`."""
+
+    __tablename__ = "conversations"
+    __table_args__ = (
+        UniqueConstraint(
+            "id",
+            "organization_id",
+            "user_id",
+            name="uq_conversations_id_org_user",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "user_id",
+            "creation_request_id",
+            name="uq_conversations_org_user_creation_req",
+        ),
+        CheckConstraint(
+            "length(trim(title)) >= 1",
+            name="non_empty_conversation_title",
+        ),
+        CheckConstraint(
+            "creation_request_id IS NULL OR length(trim(creation_request_id)) >= 1",
+            name="non_empty_creation_req_id",
+        ),
+        Index(
+            "ix_conversations_org_user_updated",
+            "organization_id",
+            "user_id",
+            "updated_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    creation_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    title: Mapped[str] = mapped_column(String(160), nullable=False, default="New conversation")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )
+
+    organization: Mapped["Organization"] = relationship(back_populates="conversations")
+    user: Mapped["User"] = relationship(back_populates="conversations")
+    messages: Mapped[list["ConversationMessage"]] = relationship(
+        back_populates="conversation",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+
+
+class ConversationMessage(Base):
+    """Immutable persisted user or validated assistant message within one conversation.
+
+    Composite FK guarantees messages can never reference a conversation belonging to a
+    different organization or owner. Never stores embeddings, storage keys, or raw HTML.
+    """
+
+    __tablename__ = "conversation_messages"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["conversation_id", "organization_id", "user_id"],
+            [
+                "conversations.id",
+                "conversations.organization_id",
+                "conversations.user_id",
+            ],
+            name="fk_conv_messages_conv_org_user",
+            ondelete="CASCADE",
+        ),
+        UniqueConstraint(
+            "conversation_id",
+            "sequence_number",
+            name="uq_conversation_messages_conv_seq",
+        ),
+        UniqueConstraint(
+            "conversation_id",
+            "client_request_id",
+            "role",
+            name="uq_conv_messages_idempotency",
+        ),
+        CheckConstraint(
+            "role IN ('user', 'assistant')",
+            name="valid_conv_message_role",
+        ),
+        CheckConstraint(
+            "sequence_number >= 1",
+            name="positive_conv_message_seq",
+        ),
+        CheckConstraint(
+            "length(content) >= 1",
+            name="non_empty_conv_message_content",
+        ),
+        CheckConstraint(
+            "verification_status IN ('not_applicable', 'verified', "
+            "'insufficient_evidence', 'unverified')",
+            name="valid_conv_message_verification",
+        ),
+        CheckConstraint(
+            "role = 'user' OR verification_status <> 'not_applicable'",
+            name="assistant_requires_verification_status",
+        ),
+        CheckConstraint(
+            "role = 'assistant' OR feedback IS NULL",
+            name="feedback_only_on_assistant",
+        ),
+        CheckConstraint(
+            "feedback IS NULL OR feedback IN ('helpful', 'not_helpful')",
+            name="valid_conv_message_feedback",
+        ),
+        CheckConstraint(
+            "retrieved_count IS NULL OR retrieved_count >= 0",
+            name="non_negative_conv_retrieved_count",
+        ),
+        Index(
+            "ix_conv_messages_org_user_conv_seq",
+            "organization_id",
+            "user_id",
+            "conversation_id",
+            "sequence_number",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    organization_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    sequence_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    client_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    verification_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="not_applicable"
+    )
+    insufficient_evidence: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    replaced: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    citations_json: Mapped[list[dict[str, object]] | None] = mapped_column(JSON, nullable=True)
+    model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    retrieved_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    feedback: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    feedback_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+
+    conversation: Mapped["Conversation"] = relationship(back_populates="messages")

@@ -1,6 +1,8 @@
 """SQLAlchemy ORM models."""
 
 from app.models.entities import (
+    Conversation,
+    ConversationMessage,
     Document,
     DocumentChunk,
     IngestionJob,
@@ -9,9 +11,12 @@ from app.models.entities import (
     OrganizationMembership,
     RefreshToken,
     User,
+    WorkerHeartbeat,
 )
 
 __all__ = [
+    "Conversation",
+    "ConversationMessage",
     "Document",
     "DocumentChunk",
     "IngestionJob",
@@ -20,4 +25,5 @@ __all__ = [
     "OrganizationMembership",
     "RefreshToken",
     "User",
+    "WorkerHeartbeat",
 ]

@@ -7,7 +7,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 MAX_RAG_QUESTION_CHARS = 2000
 MAX_RAG_DOCUMENT_SCOPE_IDS = 50
+MAX_CLIENT_REQUEST_ID_CHARS = 128
 RetrievalSource = Literal["dense", "lexical", "both"]
+AskVerificationStatus = Literal["verified", "insufficient_evidence", "unverified"]
 
 
 class RagQueryRequest(BaseModel):
@@ -20,6 +22,13 @@ class RagQueryRequest(BaseModel):
     document_ids: list[uuid.UUID] | None = Field(
         default=None,
         max_length=MAX_RAG_DOCUMENT_SCOPE_IDS,
+    )
+    conversation_id: uuid.UUID | None = None
+    client_request_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=MAX_CLIENT_REQUEST_ID_CHARS,
+        pattern=r"^[A-Za-z0-9._:-]+$",
     )
 
 
@@ -67,12 +76,20 @@ class RagCitation(BaseModel):
 
 
 class RagAskResponse(BaseModel):
-    """Grounded RAG answer response with strictly validated citations."""
+    """Grounded RAG answer response with strictly validated citations and persistence state."""
 
     question: str
     answer: str
     citations: list[RagCitation]
     insufficient_evidence: bool
     verified: bool = False
+    verification_status: AskVerificationStatus = "insufficient_evidence"
+    replaced: bool = False
     model: str
     retrieved_count: int
+    conversation_id: uuid.UUID | None = None
+    conversation_title: str | None = None
+    user_message_id: uuid.UUID | None = None
+    assistant_message_id: uuid.UUID | None = None
+    persisted: bool = False
+    persistence_error: str | None = None

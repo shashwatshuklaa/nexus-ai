@@ -381,3 +381,32 @@ export function shouldSubmitQuestionKey(event: {
 }): boolean {
   return event.key === "Enter" && !event.shiftKey && !event.isComposing;
 }
+
+export const MAX_CONVERSATION_TITLE_CHARS = 160;
+export const DEFAULT_CONVERSATION_PAGE_SIZE = 20;
+
+export function validateConversationTitle(raw: string): {
+  valid: boolean;
+  normalized: string;
+  error: string | null;
+} {
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return { valid: false, normalized, error: "Conversation title cannot be empty." };
+  }
+  if (normalized.length > MAX_CONVERSATION_TITLE_CHARS) {
+    return {
+      valid: false,
+      normalized,
+      error: `Title must not exceed ${MAX_CONVERSATION_TITLE_CHARS} characters.`,
+    };
+  }
+  return { valid: true, normalized, error: null };
+}
+
+export function generateClientRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
