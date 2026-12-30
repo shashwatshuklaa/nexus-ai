@@ -5,6 +5,7 @@ import os
 import signal
 import socket
 import threading
+import time
 import uuid
 from types import FrameType
 
@@ -43,6 +44,8 @@ def run_worker(
     )
     worker_id = build_worker_id()
     shutdown = stop_event or threading.Event()
+    recovery_interval = min(30.0, max(5.0, app_settings.worker_lease_seconds / 4.0))
+    last_recovery_at: float | None = None
 
     def _handle_signal(signum: int, _frame: FrameType | None) -> None:
         logger.info(
@@ -60,6 +63,7 @@ def run_worker(
         extra={
             "worker_id": worker_id,
             "poll_interval_seconds": app_settings.worker_poll_interval_seconds,
+            "recovery_interval_seconds": recovery_interval,
             "lease_seconds": app_settings.worker_lease_seconds,
             "max_attempts": app_settings.worker_max_attempts,
             "embed_model": app_settings.ollama_embed_model,
@@ -68,6 +72,10 @@ def run_worker(
 
     try:
         while not shutdown.is_set():
+            now_mono = time.monotonic()
+            should_recover = (
+                last_recovery_at is None or (now_mono - last_recovery_at) >= recovery_interval
+            )
             try:
                 outcome = process_next_job(
                     session_factory,
@@ -75,7 +83,10 @@ def run_worker(
                     ollama_service=ollama_service,
                     settings=app_settings,
                     worker_id=worker_id,
+                    run_stale_recovery=should_recover,
                 )
+                if should_recover:
+                    last_recovery_at = time.monotonic()
             except Exception:
                 logger.exception(
                     "Unhandled error in ingestion worker poll cycle",

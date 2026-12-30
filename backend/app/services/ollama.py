@@ -3,7 +3,7 @@
 import logging
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import httpx
@@ -282,6 +282,7 @@ class OllamaService:
         expected_dimension: int,
         batch_size: int = 16,
         timeout_seconds: float | None = None,
+        on_batch_complete: Callable[[int, int], None] | None = None,
     ) -> list[list[float]]:
         """Generate validated embeddings synchronously in bounded batches via `/api/embed`."""
         if not texts:
@@ -375,6 +376,8 @@ class OllamaService:
                     expected_dimension=expected_dimension,
                 )
                 all_embeddings.extend(batch_vectors)
+                if on_batch_complete is not None:
+                    on_batch_complete(len(all_embeddings), len(texts))
 
         return all_embeddings
 

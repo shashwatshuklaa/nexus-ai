@@ -60,6 +60,21 @@ def _chmod_quietly(path: Path, mode: int) -> None:
         os.chmod(path, mode)
 
 
+def _fsync_dir_quietly(directory: Path) -> None:
+    """Flush directory entry updates to disk on filesystems supporting dir fsync."""
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(directory, dir_flags)
+    except OSError:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            os.fsync(dir_fd)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+
+
 class LocalDocumentStorage:
     """Tenant-isolated local filesystem storage with atomic writes and symlink defenses."""
 
@@ -190,6 +205,7 @@ class LocalDocumentStorage:
             self._assert_no_symlink_below_root(final_path)
             os.replace(tmp_path, final_path)
             _chmod_quietly(final_path, 0o600)
+            _fsync_dir_quietly(org_dir)
         except Exception:
             if fd is not None:
                 with contextlib.suppress(OSError):
@@ -289,6 +305,11 @@ class LocalDocumentStorage:
         path = self._resolve_key(storage_key, organization_id=organization_id)
         try:
             path.unlink()
+            if path.parent != self.root_dir:
+                with contextlib.suppress(OSError):
+                    path.parent.rmdir()
+                    _fsync_dir_quietly(self.root_dir)
+            _fsync_dir_quietly(path.parent)
             return True
         except FileNotFoundError:
             return False
@@ -298,3 +319,68 @@ class LocalDocumentStorage:
                 code="storage_delete_error",
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             ) from exc
+
+    def iter_stored_keys(self) -> Iterable[tuple[str, float]]:
+        """Yield `(storage_key, mtime_epoch)` for non-symlink canonical files on disk."""
+        if not self.root_dir.exists() or self.root_dir.is_symlink():
+            return
+        for org_dir in sorted(self.root_dir.iterdir()):
+            if org_dir.is_symlink() or not org_dir.is_dir():
+                continue
+            for entry in sorted(org_dir.iterdir()):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if entry.name.startswith("."):
+                    continue
+                key = f"{org_dir.name}/{entry.name}"
+                if not _STORAGE_KEY_RE.fullmatch(key):
+                    continue
+                with contextlib.suppress(OSError):
+                    yield key, entry.stat(follow_symlinks=False).st_mtime
+
+    def iter_temp_files(self) -> Iterable[tuple[Path, float]]:
+        """Yield `(absolute_path, mtime_epoch)` for leftover hidden `.tmp` upload files."""
+        if not self.root_dir.exists() or self.root_dir.is_symlink():
+            return
+        for org_dir in sorted(self.root_dir.iterdir()):
+            if org_dir.is_symlink() or not org_dir.is_dir():
+                continue
+            for entry in sorted(org_dir.iterdir()):
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if not (entry.name.startswith(".") and entry.name.endswith(".tmp")):
+                    continue
+                with contextlib.suppress(OSError):
+                    yield entry, entry.stat(follow_symlinks=False).st_mtime
+
+    def iter_org_dirs(self) -> Iterable[tuple[Path, str, float]]:
+        """Yield `(org_dir_path, org_dir_name, mtime_epoch)` for non-symlink subdirectories."""
+        if not self.root_dir.exists() or self.root_dir.is_symlink():
+            return
+        for entry in sorted(self.root_dir.iterdir()):
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+            with contextlib.suppress(OSError):
+                yield entry, entry.name, entry.stat(follow_symlinks=False).st_mtime
+
+    def count_suspicious_entries(self) -> int:
+        """Count symlinks or non-canonical entries under storage root (never deletes them)."""
+        if not self.root_dir.exists():
+            return 0
+        if self.root_dir.is_symlink():
+            return 1
+        uuid_re = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+        suspicious = 0
+        for top in self.root_dir.iterdir():
+            if top.is_symlink() or not top.is_dir() or not uuid_re.fullmatch(top.name):
+                suspicious += 1
+                continue
+            for entry in top.iterdir():
+                if entry.is_symlink() or not entry.is_file():
+                    suspicious += 1
+                    continue
+                if entry.name.startswith(".") and entry.name.endswith(".tmp"):
+                    continue
+                if not _STORAGE_KEY_RE.fullmatch(f"{top.name}/{entry.name}"):
+                    suspicious += 1
+        return suspicious

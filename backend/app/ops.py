@@ -1,0 +1,256 @@
+"""Zero-cost maintenance CLI (`python -m app.ops`).
+
+Subcommands:
+- reconcile-storage: report (and optionally delete with --apply) orphan files and stale `.tmp`
+  files in document storage while flagging DB rows missing their file on disk.
+- cleanup-tokens: prune a bounded batch of expired-family or old revoked refresh tokens.
+- cleanup-jobs: prune a bounded batch of old terminal ingestion jobs (keeping each document's
+  latest job row intact so document detail views remain complete).
+"""
+
+import argparse
+import contextlib
+import json
+import logging
+import time
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings, get_settings
+from app.core.logging import configure_logging
+from app.db.session import create_db_engine, create_session_factory
+from app.models.entities import Document, IngestionJob, Organization
+from app.services.auth import cleanup_expired_refresh_tokens
+from app.services.storage import LocalDocumentStorage
+
+logger = logging.getLogger(__name__)
+_TERMINAL_JOB_STATUSES = ("succeeded", "failed", "cancelled")
+
+
+@dataclass(frozen=True, slots=True)
+class StorageReconciliationReport:
+    """Summary returned by `reconcile_storage` (never exposes absolute host paths)."""
+
+    dry_run: bool
+    grace_seconds: int
+    orphan_files_found: int
+    orphan_files_deleted: int
+    deleted_org_files_found: int
+    deleted_org_dirs_found: int
+    deleted_org_dirs_deleted: int
+    stale_temp_files_found: int
+    stale_temp_files_deleted: int
+    missing_files_found: int
+    suspicious_entries_found: int
+
+
+def reconcile_storage(
+    db: Session,
+    storage: LocalDocumentStorage,
+    *,
+    grace_seconds: int = 3600,
+    apply: bool = False,
+    now_epoch: float | None = None,
+) -> StorageReconciliationReport:
+    """Compare local storage keys with `documents` and `organizations` safely (dry-run default)."""
+    safe_grace = max(0, grace_seconds)
+    current_epoch = time.time() if now_epoch is None else now_epoch
+    cutoff_epoch = current_epoch - safe_grace
+
+    db_keys = set(db.scalars(select(Document.storage_key)).all())
+    active_org_ids = {str(org_id) for org_id in db.scalars(select(Organization.id)).all()}
+    disk_keys_seen: set[str] = set()
+    orphan_keys: list[str] = []
+    deleted_org_files_found = 0
+    stale_temps = []
+
+    for storage_key, mtime in storage.iter_stored_keys():
+        disk_keys_seen.add(storage_key)
+        if storage_key not in db_keys and mtime <= cutoff_epoch:
+            orphan_keys.append(storage_key)
+            org_prefix = storage_key.split("/", 1)[0]
+            if org_prefix not in active_org_ids:
+                deleted_org_files_found += 1
+
+    for temp_path, mtime in storage.iter_temp_files():
+        if mtime <= cutoff_epoch:
+            stale_temps.append(temp_path)
+
+    missing_keys = sorted(db_keys - disk_keys_seen)
+    suspicious_entries = storage.count_suspicious_entries()
+
+    orphans_deleted = 0
+    temps_deleted = 0
+    if apply:
+        for key in orphan_keys:
+            # Double-check DB absence and fresh mtime right before deleting so an upload
+            # that committed or touched its file during the scan is never removed.
+            exists = db.scalar(select(Document.id).where(Document.storage_key == key))
+            if exists is not None:
+                continue
+            try:
+                path = storage.path_for_key(key)
+                st = path.stat(follow_symlinks=False)
+                if st.st_mtime > cutoff_epoch:
+                    continue
+            except OSError:
+                continue
+            with contextlib.suppress(Exception):
+                if storage.delete(key):
+                    orphans_deleted += 1
+
+        for temp_path in stale_temps:
+            try:
+                if temp_path.is_symlink():
+                    continue
+                st = temp_path.stat(follow_symlinks=False)
+                if st.st_mtime > cutoff_epoch:
+                    continue
+                temp_path.unlink(missing_ok=True)
+                temps_deleted += 1
+            except OSError:
+                logger.warning("Failed to remove stale temp upload file")
+
+    # Inspect empty directories belonging to deleted organizations (after orphan removal).
+    deleted_org_dirs: list = []
+    for org_dir, org_dir_name, mtime in storage.iter_org_dirs():
+        if org_dir_name in active_org_ids:
+            continue
+        if mtime > cutoff_epoch:
+            continue
+        try:
+            if not any(org_dir.iterdir()):
+                deleted_org_dirs.append(org_dir)
+        except OSError:
+            continue
+
+    deleted_org_dirs_deleted = 0
+    if apply:
+        for org_dir in deleted_org_dirs:
+            if org_dir.name in active_org_ids or org_dir.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                org_dir.rmdir()
+                deleted_org_dirs_deleted += 1
+
+    report = StorageReconciliationReport(
+        dry_run=not apply,
+        grace_seconds=safe_grace,
+        orphan_files_found=len(orphan_keys),
+        orphan_files_deleted=orphans_deleted,
+        deleted_org_files_found=deleted_org_files_found,
+        deleted_org_dirs_found=len(deleted_org_dirs),
+        deleted_org_dirs_deleted=deleted_org_dirs_deleted,
+        stale_temp_files_found=len(stale_temps),
+        stale_temp_files_deleted=temps_deleted,
+        missing_files_found=len(missing_keys),
+        suspicious_entries_found=suspicious_entries,
+    )
+    logger.info("Storage reconciliation completed", extra=asdict(report))
+    return report
+
+
+def cleanup_terminal_ingestion_jobs(
+    db: Session,
+    *,
+    retention_days: int = 30,
+    batch_size: int = 500,
+    now: datetime | None = None,
+) -> int:
+    """Delete old terminal ingestion jobs while keeping the newest job per document."""
+    safe_retention = max(1, retention_days)
+    safe_batch = max(1, min(batch_size, 5_000))
+    current = now or datetime.now(UTC)
+    cutoff = current - timedelta(days=safe_retention)
+
+    latest_per_doc = (
+        select(
+            IngestionJob.id.label("job_id"),
+            func.row_number()
+            .over(
+                partition_by=IngestionJob.document_id,
+                order_by=(IngestionJob.created_at.desc(), IngestionJob.id.desc()),
+            )
+            .label("rn"),
+        )
+    ).subquery()
+
+    candidate_ids = (
+        select(IngestionJob.id)
+        .join(latest_per_doc, latest_per_doc.c.job_id == IngestionJob.id)
+        .where(
+            latest_per_doc.c.rn > 1,
+            IngestionJob.status.in_(_TERMINAL_JOB_STATUSES),
+            IngestionJob.finished_at.is_not(None),
+            IngestionJob.finished_at <= cutoff,
+        )
+        .limit(safe_batch)
+    )
+    result = db.execute(delete(IngestionJob).where(IngestionJob.id.in_(candidate_ids)))
+    db.commit()
+    return int(result.rowcount or 0)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Nexus AI maintenance operations CLI")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    rec = sub.add_parser("reconcile-storage", help="Report or delete orphaned upload files")
+    rec.add_argument("--grace-seconds", type=int, default=3600)
+    rec.add_argument("--apply", action="store_true", help="Delete orphan and stale temp files")
+
+    tok = sub.add_parser("cleanup-tokens", help="Prune expired-family/old revoked refresh tokens")
+    tok.add_argument("--retention-days", type=int, default=30)
+    tok.add_argument("--batch-size", type=int, default=500)
+
+    jobs = sub.add_parser("cleanup-jobs", help="Prune old non-latest terminal ingestion jobs")
+    jobs.add_argument("--retention-days", type=int, default=30)
+    jobs.add_argument("--batch-size", type=int, default=500)
+    return parser
+
+
+def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    app_settings = settings or get_settings()
+    configure_logging(level=app_settings.log_level, log_format=app_settings.log_format)
+
+    engine = create_db_engine(app_settings)
+    session_factory = create_session_factory(engine)
+    if engine is None or session_factory is None:
+        raise RuntimeError("NEXUS_DATABASE_URL must be configured before running ops commands.")
+
+    try:
+        with session_factory() as db:
+            if args.command == "reconcile-storage":
+                storage = LocalDocumentStorage(app_settings.document_storage_dir)
+                report = reconcile_storage(
+                    db,
+                    storage,
+                    grace_seconds=args.grace_seconds,
+                    apply=args.apply,
+                )
+                print(json.dumps(asdict(report)))
+            elif args.command == "cleanup-tokens":
+                deleted = cleanup_expired_refresh_tokens(
+                    db,
+                    retention_days=args.retention_days,
+                    batch_size=args.batch_size,
+                )
+                print(json.dumps({"command": "cleanup-tokens", "deleted": deleted}))
+            elif args.command == "cleanup-jobs":
+                deleted = cleanup_terminal_ingestion_jobs(
+                    db,
+                    retention_days=args.retention_days,
+                    batch_size=args.batch_size,
+                )
+                print(json.dumps({"command": "cleanup-jobs", "deleted": deleted}))
+    finally:
+        engine.dispose()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

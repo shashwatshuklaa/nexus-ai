@@ -226,7 +226,7 @@ def test_document_api_rbac_and_cross_tenant_isolation(client: TestClient) -> Non
         f"/api/v1/organizations/{org_a}/documents/{doc_id}", headers=hdr_member_a
     )
     assert deleted.status_code == 200
-    assert list(org_dir.iterdir()) == []
+    assert not org_dir.exists()
     assert (
         client.get(
             f"/api/v1/organizations/{org_a}/documents/{doc_id}",
@@ -249,7 +249,7 @@ def test_upload_duplicates_pagination_validation_and_db_failure_cleanup(client: 
     bad = _upload_file(client, org_a, hdr_a, "bad.pdf", b"not a pdf", "application/pdf")
     assert bad.status_code == 400
     assert bad.json()["error"]["code"] == "invalid_file_signature"
-    assert list((storage.root_dir / org_a).iterdir()) == []
+    assert not (storage.root_dir / org_a).exists()
 
     # Same content allowed across DIFFERENT organizations, rejected within SAME organization.
     shared = b"Shared enterprise policy text."

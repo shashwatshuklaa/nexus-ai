@@ -24,8 +24,9 @@ dist-ssr/
 *.tsbuildinfo
 npm-debug.log*
 
-# Local runtime data & caches (future milestones)
+# Local runtime data, backups & caches
 data/
+backups/
 chroma_db/
 *.sqlite
 *.db

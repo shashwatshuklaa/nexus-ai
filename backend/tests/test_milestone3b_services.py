@@ -338,7 +338,7 @@ def test_validation_rejects_bad_extensions_mimes_signatures_and_encoding(tmp_pat
             max_docx_uncompressed_bytes=10_000,
         )
     assert sig_exc.value.code == "invalid_file_signature"
-    assert list((storage.root_dir / str(org_id)).iterdir()) == []
+    assert not (storage.root_dir / str(org_id)).exists()
 
     # Invalid UTF-8 and NUL byte rejection.
     with pytest.raises(AppError) as utf8_exc:

@@ -152,14 +152,42 @@ cd backend
 .venv/bin/alembic downgrade base # rollback (destructive to tables)
 ```
 
-### Backup & Restore
+### Backup & Restore (Paired PostgreSQL + Uploaded Documents)
+
+Use `python -m app.backup` to back up and restore PostgreSQL (`database.dump`) and `NEXUS_DOCUMENT_STORAGE_DIR` (`uploads.tar.gz`) together with a SHA-256 `manifest.json` (`0700` dir / `0600` files). Pause API and worker writes for strict point-in-time consistency.
 
 ```bash
-# Backup
-docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-nexus}" "${POSTGRES_DB:-nexus_ai}" > nexus_backup.sql
+cd backend
 
-# Restore
-docker compose exec -T postgres psql -U "${POSTGRES_USER:-nexus}" "${POSTGRES_DB:-nexus_ai}" < nexus_backup.sql
+# Create paired backup (Docker Compose PostgreSQL container)
+.venv/bin/python -m app.backup create \
+  --docker-container nexus-postgres \
+  --output-dir ../backups \
+  --label pre-upgrade
+
+# Verify manifest checksums, archive safety, and pg_restore TOC
+.venv/bin/python -m app.backup verify \
+  --backup-dir ../backups/nexus-backup-<timestamp>-pre-upgrade \
+  --docker-container nexus-postgres
+
+# Restore into an EMPTY database and EMPTY storage dir (requires --confirm-restore)
+.venv/bin/python -m app.backup restore \
+  --backup-dir ../backups/nexus-backup-<timestamp>-pre-upgrade \
+  --docker-container nexus-postgres \
+  --storage-dir ../data/uploads \
+  --confirm-restore
+```
+
+If restoring into a non-empty database or upload directory, pass `--allow-non-empty-db` and/or `--allow-non-empty-storage` explicitly. If `pg_dump`/`pg_restore` are installed locally, omit `--docker-container` and supply `NEXUS_DATABASE_URL` (or `--database-url`).
+
+### Maintenance Operations (`ops.py`)
+
+```bash
+cd backend
+.venv/bin/python -m app.ops reconcile-storage --grace-seconds 3600         # dry-run
+.venv/bin/python -m app.ops reconcile-storage --grace-seconds 3600 --apply # remove expired orphans & deleted-org dirs
+.venv/bin/python -m app.ops cleanup-tokens --retention-days 30
+.venv/bin/python -m app.ops cleanup-jobs --retention-days 30
 ```
 
 ---

@@ -5,6 +5,7 @@ filesystem reads, PDF/DOCX extraction, chunking, or Ollama embedding calls.
 """
 
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,10 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.models.entities import Document, DocumentChunk, IngestionJob
 from app.services.chunking import chunk_extracted_document
-from app.services.extraction import DocumentExtractionError, extract_document_text
+from app.services.extraction import (
+    DocumentExtractionError,
+    extract_document_text_isolated,
+)
 from app.services.ollama import OllamaEmbeddingError, OllamaService
 from app.services.storage import LocalDocumentStorage
 
@@ -38,6 +42,10 @@ def _sanitize_error_message(message: str) -> str:
 def _compute_backoff_seconds(attempt_count: int) -> int:
     exponent = max(0, attempt_count - 1)
     return min(_MAX_BACKOFF_SECONDS, _BASE_BACKOFF_SECONDS * (2**exponent))
+
+
+class _LeaseLostError(Exception):
+    """Internal signal raised when a worker loses its job lease mid-processing."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,6 +516,48 @@ def _persist_ingestion_failure(
     return "failed"
 
 
+def renew_job_lease(
+    db: Session,
+    *,
+    claimed: ClaimedJob,
+    worker_id: str,
+    lease_seconds: int,
+    now: datetime | None = None,
+) -> bool:
+    """Extend a running job's lease in strict Document -> IngestionJob lock order."""
+    current = now or _utcnow()
+    lease_until = current + timedelta(seconds=lease_seconds)
+
+    document = db.scalar(
+        select(Document.id)
+        .where(
+            Document.id == claimed.document_id,
+            Document.organization_id == claimed.organization_id,
+        )
+        .with_for_update()
+    )
+    if document is None:
+        db.rollback()
+        return False
+
+    result = db.execute(
+        update(IngestionJob)
+        .where(
+            IngestionJob.id == claimed.job_id,
+            IngestionJob.organization_id == claimed.organization_id,
+            IngestionJob.document_id == claimed.document_id,
+            IngestionJob.status == "running",
+            IngestionJob.locked_by == worker_id,
+        )
+        .values(lease_expires_at=lease_until, updated_at=current)
+    )
+    if result.rowcount != 1:
+        db.rollback()
+        return False
+    db.commit()
+    return True
+
+
 def process_next_job(
     session_factory: sessionmaker[Session],
     *,
@@ -515,10 +565,13 @@ def process_next_job(
     ollama_service: OllamaService,
     settings: Settings,
     worker_id: str,
+    run_stale_recovery: bool = True,
+    heartbeat_interval_seconds: float | None = None,
 ) -> str | None:
     """Execute one poll cycle: recover stale jobs, claim one job, process outside DB tx."""
-    with session_factory() as db:
-        recover_stale_jobs(db)
+    if run_stale_recovery:
+        with session_factory() as db:
+            recover_stale_jobs(db)
 
     with session_factory() as db:
         claimed = claim_next_job(
@@ -530,19 +583,54 @@ def process_next_job(
     if claimed is None:
         return None
 
-    # Heavy work (filesystem read, parsing, chunking, Ollama HTTP) runs with ZERO DB locks held.
+    effective_heartbeat = (
+        max(5.0, min(60.0, settings.worker_lease_seconds / 3.0))
+        if heartbeat_interval_seconds is None
+        else max(0.0, heartbeat_interval_seconds)
+    )
+    last_heartbeat = time.monotonic()
+
+    def _heartbeat_if_due(*, force: bool = False) -> None:
+        nonlocal last_heartbeat
+        now_mono = time.monotonic()
+        if not force and (now_mono - last_heartbeat) < effective_heartbeat:
+            return
+        with session_factory() as hb_db:
+            still_owned = renew_job_lease(
+                hb_db,
+                claimed=claimed,
+                worker_id=worker_id,
+                lease_seconds=settings.worker_lease_seconds,
+            )
+        if not still_owned:
+            raise _LeaseLostError()
+        last_heartbeat = now_mono
+
+    def _on_embed_batch(_completed: int, _total: int) -> None:
+        _heartbeat_if_due(force=False)
+
+    # Heavy work (isolated parsing, chunking, Ollama HTTP) runs with ZERO DB locks held.
     try:
-        file_bytes = storage.read_bytes(
+        file_path = storage.path_for_key(
             claimed.storage_key,
             organization_id=claimed.organization_id,
-            max_bytes=settings.document_max_upload_bytes,
         )
-        extracted = extract_document_text(
-            file_bytes,
+        if not file_path.exists():
+            raise AppError(
+                "Stored document file was not found.",
+                code="document_file_missing",
+                status_code=404,
+            )
+        extraction_timeout = max(10.0, min(120.0, settings.worker_lease_seconds / 2.0))
+        extracted = extract_document_text_isolated(
+            file_path,
             claimed.file_extension,
+            max_upload_bytes=settings.document_max_upload_bytes,
             max_pdf_pages=settings.document_max_pdf_pages,
             max_docx_uncompressed_bytes=settings.document_max_docx_uncompressed_bytes,
             max_extracted_chars=settings.document_max_extracted_chars,
+            timeout_seconds=extraction_timeout,
+            max_cpu_seconds=max(10, int(extraction_timeout)),
         )
         chunks = chunk_extracted_document(
             extracted,
@@ -556,13 +644,26 @@ def process_next_job(
                 code="no_extractable_text",
                 retryable=False,
             )
+        _heartbeat_if_due(force=True)
         embeddings = ollama_service.embed_texts_sync(
             [chunk.content for chunk in chunks],
             model=settings.ollama_embed_model,
             expected_dimension=settings.ollama_embed_dimension,
             batch_size=_EMBED_BATCH_SIZE,
             timeout_seconds=settings.ollama_rag_timeout_seconds,
+            on_batch_complete=_on_embed_batch,
         )
+    except _LeaseLostError:
+        logger.warning(
+            "Aborting ingestion because worker lease was lost or document was deleted",
+            extra={
+                "organization_id": str(claimed.organization_id),
+                "document_id": str(claimed.document_id),
+                "job_id": str(claimed.job_id),
+                "worker_id": worker_id,
+            },
+        )
+        return "lease_lost"
     except (DocumentExtractionError, OllamaEmbeddingError) as exc:
         with session_factory() as db:
             return _persist_ingestion_failure(
