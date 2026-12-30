@@ -10,7 +10,7 @@ import uuid
 from types import FrameType
 
 from app.core.config import Settings, get_settings
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, reset_log_context, set_log_context
 from app.db.session import create_db_engine, create_session_factory
 from app.services.ingestion import process_next_job
 from app.services.ollama import OllamaService
@@ -43,9 +43,20 @@ def run_worker(
         timeout_seconds=app_settings.ollama_rag_timeout_seconds,
     )
     worker_id = build_worker_id()
+    log_tokens = set_log_context(worker_id=worker_id)
     shutdown = stop_event or threading.Event()
     recovery_interval = min(30.0, max(5.0, app_settings.worker_lease_seconds / 4.0))
+    heartbeat_log_interval = 60.0
+    started_at = time.monotonic()
     last_recovery_at: float | None = None
+    last_heartbeat_log_at = started_at
+    stats: dict[str, int | str | None] = {
+        "jobs_processed": 0,
+        "jobs_succeeded": 0,
+        "jobs_failed": 0,
+        "jobs_retrying": 0,
+        "last_job_outcome": None,
+    }
 
     def _handle_signal(signum: int, _frame: FrameType | None) -> None:
         logger.info(
@@ -87,6 +98,15 @@ def run_worker(
                 )
                 if should_recover:
                     last_recovery_at = time.monotonic()
+                if outcome is not None:
+                    stats["jobs_processed"] = int(stats["jobs_processed"] or 0) + 1
+                    stats["last_job_outcome"] = outcome
+                    if outcome == "succeeded":
+                        stats["jobs_succeeded"] = int(stats["jobs_succeeded"] or 0) + 1
+                    elif outcome == "failed":
+                        stats["jobs_failed"] = int(stats["jobs_failed"] or 0) + 1
+                    elif outcome == "retrying":
+                        stats["jobs_retrying"] = int(stats["jobs_retrying"] or 0) + 1
             except Exception:
                 logger.exception(
                     "Unhandled error in ingestion worker poll cycle",
@@ -94,11 +114,31 @@ def run_worker(
                 )
                 outcome = None
 
+            now_after = time.monotonic()
+            if (now_after - last_heartbeat_log_at) >= heartbeat_log_interval:
+                logger.info(
+                    "Ingestion worker heartbeat",
+                    extra={
+                        "worker_id": worker_id,
+                        "uptime_seconds": round(now_after - started_at, 1),
+                        **stats,
+                    },
+                )
+                last_heartbeat_log_at = now_after
+
             if outcome is None:
                 shutdown.wait(app_settings.worker_poll_interval_seconds)
     finally:
         engine.dispose()
-        logger.info("Stopped Nexus AI ingestion worker", extra={"worker_id": worker_id})
+        logger.info(
+            "Stopped Nexus AI ingestion worker",
+            extra={
+                "worker_id": worker_id,
+                "uptime_seconds": round(time.monotonic() - started_at, 1),
+                **stats,
+            },
+        )
+        reset_log_context(log_tokens)
 
 
 if __name__ == "__main__":

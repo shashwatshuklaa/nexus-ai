@@ -309,7 +309,13 @@ class OllamaService:
                     latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
                     logger.warning(
                         "Ollama embedding request timed out",
-                        extra={"batch_size": len(batch), "latency_ms": latency_ms},
+                        extra={
+                            "operation": "embed",
+                            "model": model,
+                            "batch_size": len(batch),
+                            "latency_ms": latency_ms,
+                            "error_code": "ollama_timeout",
+                        },
                     )
                     raise OllamaEmbeddingError(
                         "Embedding generation timed out.",
@@ -318,7 +324,14 @@ class OllamaService:
                         retryable=True,
                     ) from exc
                 except httpx.ConnectError as exc:
-                    logger.warning("Ollama embedding service is unreachable")
+                    logger.warning(
+                        "Ollama embedding service is unreachable",
+                        extra={
+                            "operation": "embed",
+                            "model": model,
+                            "error_code": "ollama_unreachable",
+                        },
+                    )
                     raise OllamaEmbeddingError(
                         "Embedding runtime is currently unavailable.",
                         code="ollama_unreachable",
@@ -424,7 +437,13 @@ class OllamaService:
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
             logger.warning(
                 "Ollama chat request timed out",
-                extra={"model": model, "message_count": len(messages), "latency_ms": latency_ms},
+                extra={
+                    "operation": "chat",
+                    "model": model,
+                    "message_count": len(messages),
+                    "latency_ms": latency_ms,
+                    "error_code": "ollama_timeout",
+                },
             )
             raise OllamaChatError(
                 "Answer generation timed out.",
@@ -432,7 +451,10 @@ class OllamaService:
                 status_code=status.HTTP_504_GATEWAY_TIMEOUT,
             ) from exc
         except httpx.ConnectError as exc:
-            logger.warning("Ollama chat service is unreachable")
+            logger.warning(
+                "Ollama chat service is unreachable",
+                extra={"operation": "chat", "model": model, "error_code": "ollama_unreachable"},
+            )
             raise OllamaChatError(
                 "AI runtime is currently unavailable.",
                 code="ollama_unreachable",

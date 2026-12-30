@@ -2,11 +2,12 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.orm import Session
 
 from app.api.deps import check_user_rate_limit, get_app_settings, require_org_permission
 from app.core.config import Settings
+from app.core.metrics import AppMetrics
 from app.core.permissions import Permission
 from app.db.session import get_db
 from app.models.entities import OrganizationMembership
@@ -25,6 +26,10 @@ def get_rag_ollama_service(settings: Settings = Depends(get_app_settings)) -> Ol
     )
 
 
+def get_app_metrics(request: Request) -> AppMetrics | None:
+    return getattr(request.app.state, "metrics", None)
+
+
 @router.post(
     "/search",
     response_model=RagSearchResponse,
@@ -40,6 +45,7 @@ def rag_search(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
     ollama_service: OllamaService = Depends(get_rag_ollama_service),
+    metrics: AppMetrics | None = Depends(get_app_metrics),
 ) -> RagSearchResponse:
     return search_knowledge_base(
         db,
@@ -48,6 +54,7 @@ def rag_search(
         settings=settings,
         ollama_service=ollama_service,
         top_k=payload.top_k,
+        metrics=metrics,
     )
 
 
@@ -66,6 +73,7 @@ def rag_ask(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
     ollama_service: OllamaService = Depends(get_rag_ollama_service),
+    metrics: AppMetrics | None = Depends(get_app_metrics),
 ) -> RagAskResponse:
     return ask_knowledge_base(
         db,
@@ -74,4 +82,5 @@ def rag_ask(
         settings=settings,
         ollama_service=ollama_service,
         top_k=payload.top_k,
+        metrics=metrics,
     )

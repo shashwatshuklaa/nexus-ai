@@ -13,7 +13,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_v1_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
-from app.core.logging import configure_logging
+from app.core.logging import configure_logging, reset_log_context, set_log_context
+from app.core.metrics import AppMetrics
 from app.core.rate_limit import (
     InMemoryRateLimiter,
     build_default_bucket_limits,
@@ -95,6 +96,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.db_engine = engine
     app.state.session_factory = session_factory
     app.state.auth_rate_limiter = rate_limiter
+    app.state.metrics = AppMetrics()
     app.state.document_storage = LocalDocumentStorage(app_settings.document_storage_dir)
 
     app.add_middleware(
@@ -118,43 +120,55 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> Response:
         request_id = _resolve_request_id(request.headers.get("X-Request-ID"))
         request.state.request_id = request_id
+        log_tokens = set_log_context(request_id=request_id)
         started = time.perf_counter()
 
-        response = await call_next(request)
-        duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        response.headers["X-Request-ID"] = request_id
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
-        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        try:
+            response = await call_next(request)
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            status_class = f"{response.status_code // 100}xx"
+            metrics: AppMetrics = request.app.state.metrics
+            metrics.inc("http_requests_total")
+            metrics.inc(f"http_requests_{status_class}")
+            metrics.observe_ms("http_request_duration", duration_ms)
 
-        if not (docs_enabled and request.url.path in ("/docs", "/redoc")):
-            response.headers["Content-Security-Policy"] = _API_CSP
+            response.headers["X-Request-ID"] = request_id
+            response.headers["X-Content-Type-Options"] = "nosniff"
+            response.headers["X-Frame-Options"] = "DENY"
+            response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+            response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
 
-        if request.url.path.startswith(f"{app_settings.api_v1_prefix}/"):
-            response.headers["Cache-Control"] = "no-store"
-            response.headers["Pragma"] = "no-cache"
-            response.headers["Expires"] = "0"
+            if not (docs_enabled and request.url.path in ("/docs", "/redoc")):
+                response.headers["Content-Security-Policy"] = _API_CSP
 
-        if (
-            app_settings.environment in ("staging", "production")
-            and app_settings.cookie_secure
-            and app_settings.enable_hsts
-            and _is_https_request(request, app_settings)
-        ):
-            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+            if request.url.path.startswith(f"{app_settings.api_v1_prefix}/"):
+                response.headers["Cache-Control"] = "no-store"
+                response.headers["Pragma"] = "no-cache"
+                response.headers["Expires"] = "0"
 
-        logger.info(
-            "HTTP request completed",
-            extra={
-                "request_id": request_id,
-                "method": request.method,
-                "path": request.url.path,
-                "status_code": response.status_code,
-                "duration_ms": duration_ms,
-            },
-        )
-        return response
+            if (
+                app_settings.environment in ("staging", "production")
+                and app_settings.cookie_secure
+                and app_settings.enable_hsts
+                and _is_https_request(request, app_settings)
+            ):
+                response.headers["Strict-Transport-Security"] = (
+                    "max-age=31536000; includeSubDomains"
+                )
+
+            logger.info(
+                "HTTP request completed",
+                extra={
+                    "request_id": request_id,
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status_code": response.status_code,
+                    "duration_ms": duration_ms,
+                },
+            )
+            return response
+        finally:
+            reset_log_context(log_tokens)
 
     register_exception_handlers(app)
     app.include_router(api_v1_router, prefix=app_settings.api_v1_prefix)

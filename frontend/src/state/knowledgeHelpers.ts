@@ -111,6 +111,24 @@ export function shouldPollDocuments(documents: ReadonlyArray<Pick<DocumentSummar
   return documents.some((doc) => doc.status === "pending" || doc.status === "processing");
 }
 
+export interface DocumentPollScheduleInput {
+  canRead: boolean;
+  loading: boolean;
+  hasError: boolean;
+  documents: ReadonlyArray<Pick<DocumentSummaryResponse, "status">>;
+  isDocumentVisible: boolean;
+}
+
+export function shouldScheduleDocumentPoll(input: DocumentPollScheduleInput): boolean {
+  return (
+    input.canRead &&
+    !input.loading &&
+    !input.hasError &&
+    input.isDocumentVisible &&
+    shouldPollDocuments(input.documents)
+  );
+}
+
 export function canRetryDocument(
   organization: OrganizationMembershipSummary | null,
   document: Pick<DocumentSummaryResponse, "status">,

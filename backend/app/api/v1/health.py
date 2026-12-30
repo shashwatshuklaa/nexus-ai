@@ -4,16 +4,22 @@ import platform
 import time
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Request, Response, status
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.deps import check_auth_rate_limit, get_app_settings
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.core.metrics import AppMetrics
 from app.db.session import check_database_health
+from app.models.entities import Document, IngestionJob
 from app.schemas.health import (
     DatabaseStatusResponse,
     HealthResponse,
     OllamaStatusResponse,
+    OperationalMetricsResponse,
+    ReadinessResponse,
 )
 from app.services.ollama import OllamaService
 
@@ -66,6 +72,85 @@ async def health_check(
         timestamp=datetime.now(UTC),
         uptime_seconds=uptime_seconds,
         python_version=platform.python_version(),
+    )
+
+
+@router.get(
+    "/health/ready",
+    response_model=ReadinessResponse,
+    summary="Minimal database readiness check",
+)
+def readiness_check(request: Request, response: Response) -> ReadinessResponse:
+    """Return 200 when database connectivity is healthy, 503 otherwise (no internals)."""
+    db_probe = check_database_health(getattr(request.app.state, "db_engine", None))
+    is_ready = db_probe.reachable
+    if not is_ready:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    return ReadinessResponse(
+        status="ready" if is_ready else "not_ready",
+        database="ready" if is_ready else "unavailable",
+        timestamp=datetime.now(UTC),
+    )
+
+
+@router.get(
+    "/health/metrics",
+    response_model=OperationalMetricsResponse,
+    summary="Aggregate operational metrics and queue counts (dev/test only)",
+)
+def operational_metrics(
+    request: Request,
+    settings: Settings = Depends(get_app_settings),
+) -> OperationalMetricsResponse:
+    """Return non-sensitive aggregate counters, latency rings, and queue totals."""
+    _require_non_production_diagnostics(settings)
+    started_at: float = request.app.state.started_at
+    uptime_seconds = round(max(0.0, time.monotonic() - started_at), 3)
+    metrics: AppMetrics = request.app.state.metrics
+    snap = metrics.snapshot()
+
+    queue_counts: dict[str, int] | None = None
+    session_factory = getattr(request.app.state, "session_factory", None)
+    if session_factory is not None:
+        now = datetime.now(UTC)
+        try:
+            with session_factory() as db:
+                job_rows = db.execute(
+                    select(IngestionJob.status, func.count(IngestionJob.id)).group_by(
+                        IngestionJob.status
+                    )
+                ).all()
+                by_status = {str(st): int(cnt) for st, cnt in job_rows}
+                stale_running = int(
+                    db.scalar(
+                        select(func.count(IngestionJob.id)).where(
+                            IngestionJob.status == "running",
+                            IngestionJob.lease_expires_at.is_not(None),
+                            IngestionJob.lease_expires_at <= now,
+                        )
+                    )
+                    or 0
+                )
+                ready_docs = int(
+                    db.scalar(select(func.count(Document.id)).where(Document.status == "ready"))
+                    or 0
+                )
+                queue_counts = {
+                    "queued_jobs": by_status.get("queued", 0),
+                    "running_jobs": by_status.get("running", 0),
+                    "failed_jobs": by_status.get("failed", 0),
+                    "succeeded_jobs": by_status.get("succeeded", 0),
+                    "stale_running_jobs": stale_running,
+                    "ready_documents": ready_docs,
+                }
+        except SQLAlchemyError:
+            queue_counts = None
+
+    return OperationalMetricsResponse(
+        uptime_seconds=uptime_seconds,
+        counters=snap["counters"],
+        latencies_ms=snap["latencies_ms"],
+        ingestion_queue=queue_counts,
     )
 
 

@@ -611,6 +611,10 @@ def process_next_job(
         _heartbeat_if_due(force=False)
 
     # Heavy work (isolated parsing, chunking, Ollama HTTP) runs with ZERO DB locks held.
+    job_started = time.perf_counter()
+    extract_ms = 0.0
+    chunk_ms = 0.0
+    embed_ms = 0.0
     try:
         file_path = storage.path_for_key(
             claimed.storage_key,
@@ -623,6 +627,7 @@ def process_next_job(
                 status_code=404,
             )
         extraction_timeout = max(10.0, min(120.0, settings.worker_lease_seconds / 2.0))
+        t_extract = time.perf_counter()
         extracted = extract_document_text_isolated(
             file_path,
             claimed.file_extension,
@@ -633,12 +638,16 @@ def process_next_job(
             timeout_seconds=extraction_timeout,
             max_cpu_seconds=max(10, int(extraction_timeout)),
         )
+        extract_ms = round((time.perf_counter() - t_extract) * 1000.0, 2)
+
+        t_chunk = time.perf_counter()
         chunks = chunk_extracted_document(
             extracted,
             chunk_size=settings.chunk_size_chars,
             chunk_overlap=settings.chunk_overlap_chars,
             max_chunks=settings.document_max_chunks,
         )
+        chunk_ms = round((time.perf_counter() - t_chunk) * 1000.0, 2)
         if not chunks:
             raise DocumentExtractionError(
                 "No extractable text chunks were produced from the document.",
@@ -649,6 +658,7 @@ def process_next_job(
         embed_inputs = [
             format_document_text_for_embedding(chunk.content, settings=settings) for chunk in chunks
         ]
+        t_embed = time.perf_counter()
         embeddings = ollama_service.embed_texts_sync(
             embed_inputs,
             model=settings.ollama_embed_model,
@@ -657,6 +667,7 @@ def process_next_job(
             timeout_seconds=settings.ollama_rag_timeout_seconds,
             on_batch_complete=_on_embed_batch,
         )
+        embed_ms = round((time.perf_counter() - t_embed) * 1000.0, 2)
     except _LeaseLostError:
         logger.warning(
             "Aborting ingestion because worker lease was lost or document was deleted",
@@ -708,7 +719,7 @@ def process_next_job(
             )
 
     with session_factory() as db:
-        return _persist_ingestion_success(
+        result = _persist_ingestion_success(
             db,
             claimed=claimed,
             worker_id=worker_id,
@@ -716,3 +727,22 @@ def process_next_job(
             embeddings=embeddings,
             embedding_model=settings.ollama_embed_model,
         )
+    total_ms = round((time.perf_counter() - job_started) * 1000.0, 2)
+    logger.info(
+        "Ingestion pipeline timings recorded",
+        extra={
+            "organization_id": str(claimed.organization_id),
+            "document_id": str(claimed.document_id),
+            "job_id": str(claimed.job_id),
+            "worker_id": worker_id,
+            "file_extension": claimed.file_extension,
+            "attempt_count": claimed.attempt_count,
+            "chunk_count": len(chunks),
+            "outcome": result,
+            "extract_ms": extract_ms,
+            "chunk_ms": chunk_ms,
+            "embed_ms": embed_ms,
+            "total_ms": total_ms,
+        },
+    )
+    return result

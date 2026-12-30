@@ -23,6 +23,7 @@ import {
   getDocumentStatusMeta,
   getPaginationRange,
   shouldPollDocuments,
+  shouldScheduleDocumentPoll,
   validateUploadFile,
 } from "../state/knowledgeHelpers.ts";
 import type {
@@ -78,6 +79,9 @@ export function KnowledgeWorkspace({
 
   const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<DocumentSummaryResponse | null>(null);
+  const [isTabVisible, setIsTabVisible] = useState<boolean>(() =>
+    typeof document === "undefined" ? true : document.visibilityState !== "hidden",
+  );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
@@ -85,6 +89,7 @@ export function KnowledgeWorkspace({
   const listGuardRef = useRef(createStaleGuard());
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cancelDeleteRef = useRef<HTMLButtonElement | null>(null);
+  const wasHiddenRef = useRef<boolean>(false);
 
   const loadDocuments = useCallback(
     async (opts: { silent?: boolean; targetOffset?: number; targetStatus?: DocumentStatus | "all" } = {}) => {
@@ -157,13 +162,47 @@ export function KnowledgeWorkspace({
     };
   }, [loadDocuments]);
 
-  // Poll quietly with non-overlapping setTimeout only while documents are pending/processing.
+  // Track browser tab visibility so polling pauses immediately while hidden.
+  useEffect(() => {
+    if (typeof document === "undefined") {
+      return;
+    }
+    const handleVisibilityChange = () => {
+      const visible = document.visibilityState !== "hidden";
+      setIsTabVisible(visible);
+      if (!visible) {
+        wasHiddenRef.current = true;
+        if (pollTimerRef.current !== null) {
+          clearTimeout(pollTimerRef.current);
+          pollTimerRef.current = null;
+        }
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
+
+  // Poll quietly with non-overlapping setTimeout only while tab is visible and docs are active.
   useEffect(() => {
     if (pollTimerRef.current !== null) {
       clearTimeout(pollTimerRef.current);
       pollTimerRef.current = null;
     }
-    if (!canRead || loading || listError || !shouldPollDocuments(documents)) {
+    const shouldPoll = shouldScheduleDocumentPoll({
+      canRead,
+      loading,
+      hasError: Boolean(listError),
+      documents,
+      isDocumentVisible: isTabVisible,
+    });
+    if (!shouldPoll) {
+      return;
+    }
+    if (wasHiddenRef.current) {
+      wasHiddenRef.current = false;
+      void loadDocuments({ silent: true });
       return;
     }
     pollTimerRef.current = setTimeout(() => {
@@ -177,7 +216,7 @@ export function KnowledgeWorkspace({
         pollTimerRef.current = null;
       }
     };
-  }, [canRead, documents, listError, loadDocuments, loading, pollIntervalMs]);
+  }, [canRead, documents, isTabVisible, listError, loadDocuments, loading, pollIntervalMs]);
 
   useEffect(() => {
     if (!deleteTarget) {
@@ -350,8 +389,10 @@ export function KnowledgeWorkspace({
             </span>
             {hasActiveDocuments && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 text-[10px] font-medium text-amber-200">
-                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-400" />
-                Live status updates
+                <span
+                  className={`h-1.5 w-1.5 rounded-full bg-amber-400 ${isTabVisible ? "animate-pulse" : ""}`}
+                />
+                {isTabVisible ? "Live status updates" : "Updates paused"}
               </span>
             )}
           </div>

@@ -3,6 +3,7 @@
 import html
 import logging
 import re
+import time
 import uuid
 from collections.abc import Sequence
 
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.core.errors import AppError
+from app.core.metrics import AppMetrics
 from app.models.entities import Document, DocumentChunk
 from app.schemas.rag import (
     MAX_RAG_QUESTION_CHARS,
@@ -417,8 +419,10 @@ def retrieve_relevant_chunks(
     settings: Settings,
     ollama_service: OllamaService,
     top_k: int | None = None,
+    metrics: AppMetrics | None = None,
 ) -> tuple[str, int, list[RagRetrievedChunk]]:
-    """Embed question and run strictly tenant-scoped pgvector cosine retrieval."""
+    """Embed question and run strictly tenant-scoped hybrid/dense pgvector retrieval."""
+    retrieval_started = time.perf_counter()
     normalized_question = normalize_and_validate_question(question)
     effective_top_k = resolve_top_k(top_k, settings)
 
@@ -432,6 +436,7 @@ def retrieve_relevant_chunks(
 
     # Close any open read transaction before making the blocking Ollama HTTP request.
     db.rollback()
+    t_embed = time.perf_counter()
     query_embedding = ollama_service.embed_texts_sync(
         [format_query_text_for_embedding(normalized_question, settings=settings)],
         model=settings.ollama_embed_model,
@@ -439,6 +444,7 @@ def retrieve_relevant_chunks(
         batch_size=1,
         timeout_seconds=settings.ollama_rag_timeout_seconds,
     )[0]
+    query_embed_ms = round((time.perf_counter() - t_embed) * 1000.0, 2)
 
     distance_expr = DocumentChunk.embedding.cosine_distance(query_embedding).label(
         "cosine_distance"
@@ -482,7 +488,11 @@ def retrieve_relevant_chunks(
         .order_by(distance_expr.asc())
         .limit(candidate_limit)
     )
+    t_dense = time.perf_counter()
     dense_rows = db.execute(dense_stmt).all()
+    dense_ms = round((time.perf_counter() - t_dense) * 1000.0, 2)
+    fts_ms = 0.0
+    lex_count = 0
 
     if not use_hybrid:
         db.rollback()
@@ -538,23 +548,39 @@ def retrieve_relevant_chunks(
                 .order_by(lex_score.desc(), distance_expr.asc(), DocumentChunk.id.asc())
                 .limit(candidate_limit)
             )
+            t_fts = time.perf_counter()
             lex_rows = list(db.execute(lex_stmt).all())
+            fts_ms = round((time.perf_counter() - t_fts) * 1000.0, 2)
+            lex_count = len(lex_rows)
         # End the read transaction immediately before returning control or calling Ollama chat.
         db.rollback()
 
         rrf_k = settings.rag_rrf_k
         rrf_scores: dict[uuid.UUID, float] = {}
+        lex_ranks: dict[uuid.UUID, int] = {}
+        dense_ranks: dict[uuid.UUID, int] = {}
         row_by_id: dict[uuid.UUID, object] = {}
         for rank, row in enumerate(dense_rows, start=1):
             rrf_scores[row.id] = rrf_scores.get(row.id, 0.0) + 1.0 / (rrf_k + rank)
+            dense_ranks[row.id] = rank
             row_by_id[row.id] = row
         for rank, row in enumerate(lex_rows, start=1):
             rrf_scores[row.id] = rrf_scores.get(row.id, 0.0) + 1.0 / (rrf_k + rank)
+            lex_ranks[row.id] = rank
             row_by_id[row.id] = row
 
-        ordered_ids = sorted(rrf_scores.keys(), key=lambda cid: (-rrf_scores[cid], str(cid)))[
-            :effective_top_k
-        ]
+        # Break exact RRF ties deterministically in favor of stronger lexical rank
+        # (exact code/ID matches), then dense rank, then UUID string.
+        fallback_rank = candidate_limit + 1
+        ordered_ids = sorted(
+            rrf_scores.keys(),
+            key=lambda cid: (
+                -round(rrf_scores[cid], 12),
+                lex_ranks.get(cid, fallback_rank),
+                dense_ranks.get(cid, fallback_rank),
+                str(cid),
+            ),
+        )[:effective_top_k]
         selected_rows = [row_by_id[cid] for cid in ordered_ids]
 
     results: list[RagRetrievedChunk] = []
@@ -575,6 +601,25 @@ def retrieve_relevant_chunks(
                 similarity_score=round(similarity, 6),
             )
         )
+    retrieval_ms = round((time.perf_counter() - retrieval_started) * 1000.0, 2)
+    if metrics is not None:
+        metrics.observe_ms("rag_retrieval", retrieval_ms)
+    logger.info(
+        "RAG retrieval completed",
+        extra={
+            "organization_id": str(organization_id),
+            "hybrid_enabled": use_hybrid,
+            "top_k": effective_top_k,
+            "dense_count": len(dense_rows),
+            "fts_count": lex_count,
+            "returned_count": len(results),
+            "top_similarity": results[0].similarity_score if results else None,
+            "query_embed_ms": query_embed_ms,
+            "dense_ms": dense_ms,
+            "fts_ms": fts_ms,
+            "retrieval_ms": retrieval_ms,
+        },
+    )
     return normalized_question, effective_top_k, results
 
 
@@ -586,8 +631,11 @@ def search_knowledge_base(
     settings: Settings,
     ollama_service: OllamaService,
     top_k: int | None = None,
+    metrics: AppMetrics | None = None,
 ) -> RagSearchResponse:
-    """Return top-k organization-scoped document chunks ordered by cosine similarity."""
+    """Return top-k organization-scoped document chunks ordered by retrieval relevance."""
+    if metrics is not None:
+        metrics.inc("rag_search_total")
     normalized_question, effective_top_k, results = retrieve_relevant_chunks(
         db,
         organization_id=organization_id,
@@ -595,6 +643,7 @@ def search_knowledge_base(
         settings=settings,
         ollama_service=ollama_service,
         top_k=top_k,
+        metrics=metrics,
     )
     return RagSearchResponse(
         question=normalized_question,
@@ -612,8 +661,12 @@ def ask_knowledge_base(
     ollama_service: OllamaService,
     top_k: int | None = None,
     min_similarity: float | None = None,
+    metrics: AppMetrics | None = None,
 ) -> RagAskResponse:
     """Retrieve tenant-scoped chunks and generate a grounded, citation-validated answer."""
+    ask_started = time.perf_counter()
+    if metrics is not None:
+        metrics.inc("rag_ask_total")
     effective_min_similarity = (
         settings.rag_min_similarity if min_similarity is None else min_similarity
     )
@@ -624,12 +677,28 @@ def ask_knowledge_base(
         settings=settings,
         ollama_service=ollama_service,
         top_k=top_k,
+        metrics=metrics,
     )
 
     relevant_chunks = [
         chunk for chunk in retrieved_chunks if chunk.similarity_score >= effective_min_similarity
     ]
     if not relevant_chunks:
+        if metrics is not None:
+            metrics.inc("rag_insufficient_evidence_total")
+            metrics.observe_ms(
+                "rag_ask_total", round((time.perf_counter() - ask_started) * 1000.0, 2)
+            )
+        logger.info(
+            "RAG ask short-circuited due to insufficient similarity",
+            extra={
+                "organization_id": str(organization_id),
+                "retrieved_count": len(retrieved_chunks),
+                "min_similarity": effective_min_similarity,
+                "insufficient_evidence": True,
+                "model": settings.ollama_chat_model,
+            },
+        )
         return RagAskResponse(
             question=normalized_question,
             answer=INSUFFICIENT_EVIDENCE_MESSAGE,
@@ -645,6 +714,8 @@ def ask_knowledge_base(
         max_context_chars=settings.rag_max_context_chars,
     )
     if not included_chunks:
+        if metrics is not None:
+            metrics.inc("rag_insufficient_evidence_total")
         return RagAskResponse(
             question=normalized_question,
             answer=INSUFFICIENT_EVIDENCE_MESSAGE,
@@ -654,14 +725,35 @@ def ask_knowledge_base(
             retrieved_count=len(retrieved_chunks),
         )
 
+    t_gen = time.perf_counter()
     raw_answer = ollama_service.generate_chat_sync(
         messages,
         model=settings.ollama_chat_model,
         timeout_seconds=settings.ollama_rag_timeout_seconds,
     )
+    generation_ms = round((time.perf_counter() - t_gen) * 1000.0, 2)
     answer, citations, insufficient = extract_and_validate_citations(
         raw_answer,
         included_chunks,
+    )
+    total_ms = round((time.perf_counter() - ask_started) * 1000.0, 2)
+    if metrics is not None:
+        metrics.observe_ms("rag_generation", generation_ms)
+        metrics.observe_ms("rag_ask_total", total_ms)
+        if insufficient:
+            metrics.inc("rag_insufficient_evidence_total")
+    logger.info(
+        "RAG ask completed",
+        extra={
+            "organization_id": str(organization_id),
+            "model": settings.ollama_chat_model,
+            "retrieved_count": len(retrieved_chunks),
+            "included_context_count": len(included_chunks),
+            "citation_count": len(citations),
+            "insufficient_evidence": insufficient,
+            "generation_ms": generation_ms,
+            "total_ms": total_ms,
+        },
     )
     return RagAskResponse(
         question=normalized_question,

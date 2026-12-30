@@ -19,6 +19,7 @@ import {
   getPaginationRange,
   MAX_RAG_QUESTION_CHARS,
   shouldPollDocuments,
+  shouldScheduleDocumentPoll,
   shouldSubmitQuestionKey,
   validateRagQuestion,
   validateUploadFile,
@@ -226,6 +227,52 @@ describe("knowledge workspace helpers", () => {
 
     guard.invalidate();
     assert.equal(guard.isCurrent("org-b", orgBToken), false);
+  });
+
+  it("pauses document polling when the browser tab is hidden", () => {
+    const activeDocs = [{ status: "processing" as const }];
+    const readyDocs = [{ status: "ready" as const }];
+
+    assert.equal(
+      shouldScheduleDocumentPoll({
+        canRead: true,
+        loading: false,
+        hasError: false,
+        documents: activeDocs,
+        isDocumentVisible: true,
+      }),
+      true,
+    );
+    assert.equal(
+      shouldScheduleDocumentPoll({
+        canRead: true,
+        loading: false,
+        hasError: false,
+        documents: activeDocs,
+        isDocumentVisible: false,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldScheduleDocumentPoll({
+        canRead: true,
+        loading: false,
+        hasError: false,
+        documents: readyDocs,
+        isDocumentVisible: true,
+      }),
+      false,
+    );
+    assert.equal(
+      shouldScheduleDocumentPoll({
+        canRead: true,
+        loading: false,
+        hasError: true,
+        documents: activeDocs,
+        isDocumentVisible: true,
+      }),
+      false,
+    );
   });
 
   it("never uses dangerouslySetInnerHTML or exposes storage keys in Knowledge components", () => {

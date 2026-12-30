@@ -48,3 +48,20 @@ class OllamaStatusResponse(BaseModel):
     models: list[OllamaModelInfo] = Field(default_factory=list)
     latency_ms: float | None = Field(default=None, ge=0.0)
     detail: str | None = None
+
+
+class ReadinessResponse(BaseModel):
+    """Minimal production-safe readiness response (no URLs, versions, or stack traces)."""
+
+    status: Literal["ready", "not_ready"]
+    database: Literal["ready", "unavailable"]
+    timestamp: datetime
+
+
+class OperationalMetricsResponse(BaseModel):
+    """Aggregate dev/test operational metrics (no PII, document content, or secrets)."""
+
+    uptime_seconds: float = Field(ge=0.0)
+    counters: dict[str, int]
+    latencies_ms: dict[str, dict[str, float | int]]
+    ingestion_queue: dict[str, int] | None = None
