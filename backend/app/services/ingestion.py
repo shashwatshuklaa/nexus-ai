@@ -54,47 +54,98 @@ class ClaimedJob:
 
 
 def recover_stale_jobs(db: Session, *, now: datetime | None = None) -> int:
-    """Recover running jobs whose lease has expired (re-queue or mark failed)."""
+    """Recover running jobs whose lease has expired in strict Document -> Job -> Chunk order.
+
+    Acquiring locks in the same global order as `delete_document`, `retry_document_ingestion`,
+    and `_persist_ingestion_*` prevents PostgreSQL deadlocks.
+    """
     current = now or _utcnow()
-    stale_jobs = list(
-        db.scalars(
+    candidates = db.execute(
+        select(
+            IngestionJob.id,
+            IngestionJob.organization_id,
+            IngestionJob.document_id,
+        )
+        .where(
+            IngestionJob.status == "running",
+            IngestionJob.lease_expires_at.is_not(None),
+            IngestionJob.lease_expires_at <= current,
+        )
+        .order_by(IngestionJob.lease_expires_at.asc(), IngestionJob.id.asc())
+        .limit(50)
+    ).all()
+    if not candidates:
+        return 0
+
+    recovered = 0
+    for job_id, org_id, doc_id in candidates:
+        doc_exists = db.scalar(
+            select(Document.id).where(
+                Document.id == doc_id,
+                Document.organization_id == org_id,
+            )
+        )
+        if doc_exists is None:
+            orphan_job = db.scalar(
+                select(IngestionJob)
+                .where(
+                    IngestionJob.id == job_id,
+                    IngestionJob.organization_id == org_id,
+                    IngestionJob.status == "running",
+                    IngestionJob.lease_expires_at.is_not(None),
+                    IngestionJob.lease_expires_at <= current,
+                )
+                .with_for_update(skip_locked=True)
+            )
+            if orphan_job is None:
+                db.rollback()
+                continue
+            orphan_job.status = "cancelled"
+            orphan_job.locked_by = None
+            orphan_job.lease_expires_at = None
+            orphan_job.finished_at = current
+            orphan_job.updated_at = current
+            db.commit()
+            recovered += 1
+            continue
+
+        # Lock Document FIRST (global lock order: Document -> IngestionJob -> DocumentChunk).
+        document = db.scalar(
+            select(Document)
+            .where(
+                Document.id == doc_id,
+                Document.organization_id == org_id,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if document is None:
+            # Document is currently locked by another transaction or was just deleted.
+            db.rollback()
+            continue
+
+        job = db.scalar(
             select(IngestionJob)
             .where(
+                IngestionJob.id == job_id,
+                IngestionJob.organization_id == org_id,
+                IngestionJob.document_id == doc_id,
                 IngestionJob.status == "running",
                 IngestionJob.lease_expires_at.is_not(None),
                 IngestionJob.lease_expires_at <= current,
             )
             .with_for_update(skip_locked=True)
-        ).all()
-    )
-    if not stale_jobs:
-        return 0
+        )
+        if job is None:
+            db.rollback()
+            continue
 
-    recovered = 0
-    for job in stale_jobs:
         # Remove any partial chunks before re-queueing or failing.
         db.execute(
             delete(DocumentChunk).where(
-                DocumentChunk.organization_id == job.organization_id,
-                DocumentChunk.document_id == job.document_id,
+                DocumentChunk.organization_id == org_id,
+                DocumentChunk.document_id == doc_id,
             )
         )
-        document = db.scalar(
-            select(Document)
-            .where(
-                Document.id == job.document_id,
-                Document.organization_id == job.organization_id,
-            )
-            .with_for_update()
-        )
-        if document is None:
-            job.status = "cancelled"
-            job.locked_by = None
-            job.lease_expires_at = None
-            job.finished_at = current
-            job.updated_at = current
-            recovered += 1
-            continue
 
         if job.attempt_count >= job.max_attempts:
             job.status = "failed"
@@ -121,10 +172,12 @@ def recover_stale_jobs(db: Session, *, now: datetime | None = None) -> int:
             if document.status == "processing":
                 document.status = "pending"
                 document.updated_at = current
+
+        db.commit()
         recovered += 1
 
-    db.commit()
-    logger.warning("Recovered stale ingestion jobs", extra={"count": recovered})
+    if recovered:
+        logger.warning("Recovered stale ingestion jobs", extra={"count": recovered})
     return recovered
 
 
@@ -135,77 +188,122 @@ def claim_next_job(
     lease_seconds: int,
     now: datetime | None = None,
 ) -> ClaimedJob | None:
-    """Claim one eligible queued job using `SELECT ... FOR UPDATE SKIP LOCKED`."""
+    """Claim one eligible queued job in strict Document -> IngestionJob lock order."""
     current = now or _utcnow()
     lease_until = current + timedelta(seconds=lease_seconds)
 
-    candidate = db.scalar(
-        select(IngestionJob)
+    candidates = db.execute(
+        select(
+            IngestionJob.id,
+            IngestionJob.organization_id,
+            IngestionJob.document_id,
+        )
         .where(
             IngestionJob.status == "queued",
             IngestionJob.next_run_at <= current,
         )
         .order_by(IngestionJob.next_run_at.asc(), IngestionJob.created_at.asc())
-        .limit(1)
-        .with_for_update(skip_locked=True)
-    )
-    if candidate is None:
+        .limit(20)
+    ).all()
+    if not candidates:
         return None
 
-    # Conditional UPDATE protects against double-claim even if SKIP LOCKED is a no-op (SQLite).
-    claimed_result = db.execute(
-        update(IngestionJob)
-        .where(
-            IngestionJob.id == candidate.id,
-            IngestionJob.status == "queued",
+    for job_id, org_id, doc_id in candidates:
+        doc_exists = db.scalar(
+            select(Document.id).where(
+                Document.id == doc_id,
+                Document.organization_id == org_id,
+            )
         )
-        .values(
-            status="running",
-            attempt_count=IngestionJob.attempt_count + 1,
-            locked_by=worker_id,
-            lease_expires_at=lease_until,
-            started_at=candidate.started_at or current,
-            updated_at=current,
-        )
-    )
-    if claimed_result.rowcount != 1:
-        db.rollback()
-        return None
+        if doc_exists is None:
+            orphan = db.execute(
+                update(IngestionJob)
+                .where(
+                    IngestionJob.id == job_id,
+                    IngestionJob.organization_id == org_id,
+                    IngestionJob.status == "queued",
+                )
+                .values(
+                    status="cancelled",
+                    locked_by=None,
+                    lease_expires_at=None,
+                    finished_at=current,
+                    updated_at=current,
+                )
+            )
+            if orphan.rowcount == 1:
+                db.commit()
+            else:
+                db.rollback()
+            continue
 
-    db.refresh(candidate)
-    document = db.scalar(
-        select(Document)
-        .where(
-            Document.id == candidate.document_id,
-            Document.organization_id == candidate.organization_id,
+        # Lock Document FIRST (global lock order: Document -> IngestionJob).
+        document = db.scalar(
+            select(Document)
+            .where(
+                Document.id == doc_id,
+                Document.organization_id == org_id,
+            )
+            .with_for_update(skip_locked=True)
         )
-        .with_for_update()
-    )
-    if document is None:
-        candidate.status = "cancelled"
-        candidate.locked_by = None
-        candidate.lease_expires_at = None
-        candidate.finished_at = current
-        candidate.updated_at = current
+        if document is None:
+            db.rollback()
+            continue
+
+        candidate = db.scalar(
+            select(IngestionJob)
+            .where(
+                IngestionJob.id == job_id,
+                IngestionJob.organization_id == org_id,
+                IngestionJob.document_id == doc_id,
+                IngestionJob.status == "queued",
+                IngestionJob.next_run_at <= current,
+            )
+            .with_for_update(skip_locked=True)
+        )
+        if candidate is None:
+            db.rollback()
+            continue
+
+        # Conditional UPDATE protects against double-claim even if SKIP LOCKED is a no-op (SQLite).
+        claimed_result = db.execute(
+            update(IngestionJob)
+            .where(
+                IngestionJob.id == candidate.id,
+                IngestionJob.status == "queued",
+            )
+            .values(
+                status="running",
+                attempt_count=IngestionJob.attempt_count + 1,
+                locked_by=worker_id,
+                lease_expires_at=lease_until,
+                started_at=candidate.started_at or current,
+                updated_at=current,
+            )
+        )
+        if claimed_result.rowcount != 1:
+            db.rollback()
+            continue
+
+        db.refresh(candidate)
+        document.status = "processing"
+        document.error_code = None
+        document.error_message = None
+        document.updated_at = current
+
+        snapshot = ClaimedJob(
+            job_id=candidate.id,
+            organization_id=candidate.organization_id,
+            document_id=document.id,
+            storage_key=document.storage_key,
+            file_extension=document.file_extension,
+            attempt_count=candidate.attempt_count,
+            max_attempts=candidate.max_attempts,
+        )
         db.commit()
-        return None
+        return snapshot
 
-    document.status = "processing"
-    document.error_code = None
-    document.error_message = None
-    document.updated_at = current
-
-    snapshot = ClaimedJob(
-        job_id=candidate.id,
-        organization_id=candidate.organization_id,
-        document_id=document.id,
-        storage_key=document.storage_key,
-        file_extension=document.file_extension,
-        attempt_count=candidate.attempt_count,
-        max_attempts=candidate.max_attempts,
-    )
-    db.commit()
-    return snapshot
+    return None
 
 
 def _persist_ingestion_success(

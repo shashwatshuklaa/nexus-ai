@@ -1,4 +1,4 @@
-"""Bounded single-process sliding-window rate limiter.
+"""Bounded single-process sliding-window rate limiter with per-bucket isolation.
 
 IMPORTANT: This in-memory limiter is single-process only. Counts reset on restart
 and scale independently per worker process. Do NOT rely on it as a shared
@@ -24,6 +24,63 @@ _SAFE_KEY_PART_RE = re.compile(r"^[A-Za-z0-9._:@/\[\]-]{1,128}$")
 _MAX_FORWARDED_HEADER_LENGTH = 512
 _MAX_FORWARDED_HOPS = 10
 _MAX_EXPIRED_EVICTIONS_PER_CHECK = 32
+
+# Relative capacity shares inside `max_keys` so flooding one bucket (especially login)
+# cannot starve session management, document APIs, or RAG queries.
+_DEFAULT_PARTITION_WEIGHTS: tuple[tuple[str, int], ...] = (
+    ("login_pair", 20),
+    ("login_acct", 15),
+    ("login_ip", 15),
+    ("register", 8),
+    ("refresh", 10),
+    ("logout", 5),
+    ("documents", 6),
+    ("rag", 6),
+    ("organizations", 6),
+    ("health", 3),
+    ("default", 6),
+)
+
+
+def build_default_bucket_limits(max_keys: int) -> dict[str, int]:
+    """Partition `max_keys` across known API buckets so no single flood starves others."""
+    safe_total = max(1, max_keys)
+    partition_count = len(_DEFAULT_PARTITION_WEIGHTS)
+    if safe_total < partition_count:
+        return {}
+
+    limits: dict[str, int] = {}
+    allocated = 0
+    for name, weight in _DEFAULT_PARTITION_WEIGHTS[:-1]:
+        cap = max(1, (safe_total * weight) // 100)
+        limits[name] = cap
+        allocated += cap
+
+    last_name, _ = _DEFAULT_PARTITION_WEIGHTS[-1]
+    limits[last_name] = max(1, safe_total - allocated)
+    # Trim excess if integer floor/max pushed allocated slightly over safe_total.
+    while sum(limits.values()) > safe_total:
+        largest = max(limits, key=lambda key: limits[key])
+        if limits[largest] <= 1:
+            break
+        limits[largest] -= 1
+    return limits
+
+
+def resolve_rate_limit_partition(bucket: str) -> str:
+    """Map a fine-grained bucket name (`doc_upload:ip`, `rag_ask:user`) to its pool."""
+    base = bucket.split(":", 1)[0].strip().lower()
+    if base in ("login_pair", "login_acct", "login_ip", "register", "refresh", "logout"):
+        return base
+    if base.startswith("doc_"):
+        return "documents"
+    if base.startswith("rag_"):
+        return "rag"
+    if base.startswith(("org_", "invite_", "member_")):
+        return "organizations"
+    if base.startswith("health_"):
+        return "health"
+    return "default"
 
 
 def _sanitize_key_part(raw: str) -> str:
@@ -61,7 +118,7 @@ def is_request_from_trusted_proxy(request: Request, settings: Settings) -> bool:
 
 
 class InMemoryRateLimiter:
-    """Thread-safe bounded LRU sliding-window rate limiter with O(1) amortized cleanup."""
+    """Thread-safe bounded, bucket-partitioned LRU sliding-window rate limiter."""
 
     def __init__(
         self,
@@ -70,11 +127,14 @@ class InMemoryRateLimiter:
         window_seconds: int,
         max_keys: int = 10_000,
         hash_secret: str | None = None,
+        bucket_limits: dict[str, int] | None = None,
     ) -> None:
         self.max_requests = max_requests
         self.window_seconds = window_seconds
         self.max_keys = max(1, max_keys)
-        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+        self._bucket_limits = dict(bucket_limits) if bucket_limits else {}
+        self._partitions: dict[str, OrderedDict[str, deque[float]]] = {}
+        self._total_keys = 0
         self._lock = threading.Lock()
         # Ephemeral per-process HMAC key when no signing secret is configured.
         self._hash_key = hash_secret.encode("utf-8") if hash_secret else secrets.token_bytes(32)
@@ -84,42 +144,93 @@ class InMemoryRateLimiter:
         normalized = value.strip().lower().encode("utf-8", errors="replace")
         return hmac.new(self._hash_key, normalized, hashlib.sha256).hexdigest()[:32]
 
-    def _evict_expired_from_head(self, cutoff: float, limit: int) -> None:
-        """Evict up to `limit` expired buckets from the LRU front in O(limit) time."""
+    def _resolve_namespace(self, safe_key: str, namespace: str | None) -> str:
+        if namespace is not None:
+            cleaned = namespace.strip().lower()
+            if cleaned in self._bucket_limits or not self._bucket_limits:
+                return cleaned or "default"
+            return "default"
+        if ":" not in safe_key:
+            return "default"
+        prefix = safe_key.split(":", 1)[0].strip().lower()
+        if not self._bucket_limits:
+            return prefix or "default"
+        return resolve_rate_limit_partition(prefix)
+
+    def _partition_cap(self, namespace: str) -> int:
+        if not self._bucket_limits:
+            return self.max_keys
+        return max(1, self._bucket_limits.get(namespace, self._bucket_limits.get("default", 1)))
+
+    def _evict_expired_from_head(
+        self,
+        partition: OrderedDict[str, deque[float]],
+        cutoff: float,
+        limit: int,
+    ) -> None:
+        """Evict up to `limit` expired buckets from one partition's LRU front."""
         for _ in range(limit):
-            if not self._buckets:
+            if not partition:
                 return
-            oldest_key, oldest_entries = next(iter(self._buckets.items()))
+            oldest_key, oldest_entries = next(iter(partition.items()))
             if not oldest_entries or oldest_entries[-1] <= cutoff:
-                del self._buckets[oldest_key]
+                del partition[oldest_key]
+                self._total_keys -= 1
             else:
                 return
 
-    def check(self, key: str, *, max_requests: int | None = None) -> tuple[bool, int]:
+    def check(
+        self,
+        key: str,
+        *,
+        max_requests: int | None = None,
+        namespace: str | None = None,
+    ) -> tuple[bool, int]:
         """Record a hit and return `(allowed, retry_after_seconds)`."""
         limit = self.max_requests if max_requests is None else max_requests
         safe_key = _sanitize_key_part(key)
+        resolved_ns = self._resolve_namespace(safe_key, namespace)
+        ns_cap = self._partition_cap(resolved_ns)
         now = time.monotonic()
         cutoff = now - self.window_seconds
 
         with self._lock:
-            self._evict_expired_from_head(cutoff, _MAX_EXPIRED_EVICTIONS_PER_CHECK)
+            partition = self._partitions.get(resolved_ns)
+            if partition is None:
+                partition = OrderedDict()
+                self._partitions[resolved_ns] = partition
 
-            timestamps = self._buckets.get(safe_key)
+            self._evict_expired_from_head(partition, cutoff, _MAX_EXPIRED_EVICTIONS_PER_CHECK)
+
+            timestamps = partition.get(safe_key)
             if timestamps is None:
-                if len(self._buckets) >= self.max_keys:
-                    # Try one more bounded sweep; if all slots remain active, fail closed
-                    # so spoofed-IP floods cannot evict blocked attackers or grow memory.
-                    self._evict_expired_from_head(cutoff, _MAX_EXPIRED_EVICTIONS_PER_CHECK)
-                if len(self._buckets) >= self.max_keys:
-                    _, head_entries = next(iter(self._buckets.items()))
-                    oldest = head_entries[-1] if head_entries else now
+                if len(partition) >= ns_cap or self._total_keys >= self.max_keys:
+                    # Try one more bounded sweep inside this partition; fail closed within
+                    # the saturated partition so attackers cannot evict blocked keys or
+                    # starve other isolated partitions.
+                    self._evict_expired_from_head(
+                        partition, cutoff, _MAX_EXPIRED_EVICTIONS_PER_CHECK
+                    )
+                if self._total_keys >= self.max_keys:
+                    remaining = _MAX_EXPIRED_EVICTIONS_PER_CHECK
+                    for other_name, other_part in self._partitions.items():
+                        if other_name == resolved_ns or remaining <= 0:
+                            continue
+                        before = self._total_keys
+                        self._evict_expired_from_head(other_part, cutoff, remaining)
+                        remaining -= before - self._total_keys
+                        if self._total_keys < self.max_keys:
+                            break
+                if len(partition) >= ns_cap or self._total_keys >= self.max_keys:
+                    head = next(iter(partition.values()), None)
+                    oldest = head[-1] if head else now
                     retry_after = max(1, math.ceil(self.window_seconds - (now - oldest)))
                     return False, retry_after
                 timestamps = deque()
-                self._buckets[safe_key] = timestamps
+                partition[safe_key] = timestamps
+                self._total_keys += 1
             else:
-                self._buckets.move_to_end(safe_key)
+                partition.move_to_end(safe_key)
 
             while timestamps and timestamps[0] <= cutoff:
                 timestamps.popleft()
@@ -134,14 +245,25 @@ class InMemoryRateLimiter:
         return True, 0
 
     def reset(self) -> None:
-        """Clear all recorded hits (intended for tests)."""
+        """Clear all recorded hits across all partitions (intended for tests)."""
         with self._lock:
-            self._buckets.clear()
+            self._partitions.clear()
+            self._total_keys = 0
 
     @property
     def tracked_key_count(self) -> int:
         with self._lock:
-            return len(self._buckets)
+            return self._total_keys
+
+    def partition_key_count(self, namespace: str) -> int:
+        with self._lock:
+            partition = self._partitions.get(namespace)
+            return len(partition) if partition is not None else 0
+
+    def tracked_keys(self) -> list[str]:
+        """Return a snapshot of all currently tracked sanitized keys."""
+        with self._lock:
+            return [key for part in self._partitions.values() for key in part]
 
 
 def get_client_identifier(request: Request, settings: Settings | None = None) -> str:
@@ -198,9 +320,11 @@ def enforce_rate_limit(
 
     raw_identifier = subject if subject is not None else get_client_identifier(request, settings)
     safe_identifier = _sanitize_key_part(raw_identifier)
+    partition = resolve_rate_limit_partition(bucket)
     allowed, retry_after = limiter.check(
         f"{bucket}:{safe_identifier}",
         max_requests=max_requests,
+        namespace=partition,
     )
     if not allowed:
         raise AppError(

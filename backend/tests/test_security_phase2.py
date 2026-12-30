@@ -165,7 +165,7 @@ def test_login_per_account_throttling_isolates_shared_proxy_users(test_settings:
             assert blocked.headers.get("Retry-After") is not None
 
             # Raw email must never appear in rate limiter keys.
-            raw_keys = list(app.state.auth_rate_limiter._buckets.keys())
+            raw_keys = app.state.auth_rate_limiter.tracked_keys()
             assert all("victim@example.com" not in k.lower() for k in raw_keys)
 
             # Another user behind the same proxy IP is NOT locked out.

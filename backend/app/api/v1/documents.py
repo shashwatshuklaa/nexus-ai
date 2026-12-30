@@ -82,6 +82,7 @@ def upload_org_document(
     "",
     response_model=DocumentListResponse,
     summary="List organization documents (paginated)",
+    dependencies=[Depends(check_user_rate_limit("doc_read", max_requests_multiplier=3))],
 )
 def list_org_documents(
     organization_id: uuid.UUID,
@@ -108,6 +109,7 @@ def list_org_documents(
     "/{document_id}",
     response_model=DocumentDetailResponse,
     summary="Get document metadata and latest ingestion job status",
+    dependencies=[Depends(check_user_rate_limit("doc_read", max_requests_multiplier=3))],
 )
 def get_org_document(
     organization_id: uuid.UUID,
@@ -129,7 +131,7 @@ def get_org_document(
     response_model=DocumentRetryResponse,
     status_code=status.HTTP_202_ACCEPTED,
     summary="Retry ingestion for a failed document",
-    dependencies=[Depends(check_user_rate_limit("doc_upload"))],
+    dependencies=[Depends(check_user_rate_limit("doc_retry"))],
 )
 def retry_org_document(
     organization_id: uuid.UUID,

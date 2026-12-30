@@ -10,12 +10,14 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -260,6 +262,11 @@ class Document(Base):
     __tablename__ = "documents"
     __table_args__ = (
         UniqueConstraint(
+            "id",
+            "organization_id",
+            name="uq_documents_id_organization",
+        ),
+        UniqueConstraint(
             "organization_id",
             "content_hash",
             name="uq_documents_organization_content_hash",
@@ -337,6 +344,12 @@ class DocumentChunk(Base):
             "chunk_index",
             name="uq_document_chunks_document_chunk_index",
         ),
+        ForeignKeyConstraint(
+            ["document_id", "organization_id"],
+            ["documents.id", "documents.organization_id"],
+            name="fk_document_chunks_doc_org_documents",
+            ondelete="CASCADE",
+        ),
         CheckConstraint(
             "chunk_index >= 0",
             name="non_negative_chunk_index",
@@ -365,11 +378,7 @@ class DocumentChunk(Base):
         ForeignKey("organizations.id", ondelete="CASCADE"),
         nullable=False,
     )
-    document_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
-        ForeignKey("documents.id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    document_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     char_count: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -389,6 +398,12 @@ class IngestionJob(Base):
 
     __tablename__ = "ingestion_jobs"
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["document_id", "organization_id"],
+            ["documents.id", "documents.organization_id"],
+            name="fk_ingestion_jobs_doc_org_documents",
+            ondelete="CASCADE",
+        ),
         CheckConstraint(
             "job_type IN ('ingest', 'reindex')",
             name="valid_ingestion_job_type",
@@ -407,6 +422,13 @@ class IngestionJob(Base):
         ),
         Index("ix_ingestion_jobs_status_next_run", "status", "next_run_at"),
         Index("ix_ingestion_jobs_org_document", "organization_id", "document_id"),
+        Index(
+            "uq_ingestion_jobs_one_active_per_document",
+            "document_id",
+            unique=True,
+            postgresql_where=text("status IN ('queued', 'running')"),
+            sqlite_where=text("status IN ('queued', 'running')"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -415,11 +437,7 @@ class IngestionJob(Base):
         ForeignKey("organizations.id", ondelete="CASCADE"),
         nullable=False,
     )
-    document_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True),
-        ForeignKey("documents.id", ondelete="CASCADE"),
-        nullable=False,
-    )
+    document_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     job_type: Mapped[str] = mapped_column(String(32), nullable=False, default="ingest")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)

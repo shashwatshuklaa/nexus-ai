@@ -74,8 +74,13 @@ def get_current_user(
     return user
 
 
-def check_user_rate_limit(bucket: str) -> Callable[..., None]:
+def check_user_rate_limit(
+    bucket: str,
+    *,
+    max_requests_multiplier: int = 1,
+) -> Callable[..., None]:
     """Return a dependency enforcing in-memory per-user and per-IP rate limits."""
+    safe_multiplier = max(1, max_requests_multiplier)
 
     def _dependency(
         request: Request,
@@ -83,13 +88,23 @@ def check_user_rate_limit(bucket: str) -> Callable[..., None]:
         settings: Settings = Depends(get_app_settings),
         limiter: InMemoryRateLimiter = Depends(get_auth_rate_limiter),
     ) -> None:
-        enforce_rate_limit(request, bucket=f"{bucket}:ip", settings=settings, limiter=limiter)
+        effective_max = (
+            settings.auth_rate_limit_max_requests * safe_multiplier if safe_multiplier > 1 else None
+        )
+        enforce_rate_limit(
+            request,
+            bucket=f"{bucket}:ip",
+            settings=settings,
+            limiter=limiter,
+            max_requests=effective_max,
+        )
         enforce_rate_limit(
             request,
             bucket=f"{bucket}:user",
             settings=settings,
             limiter=limiter,
             subject=str(current_user.id),
+            max_requests=effective_max,
         )
 
     return _dependency

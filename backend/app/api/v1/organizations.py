@@ -83,6 +83,7 @@ def list_orgs(
     "/switch",
     response_model=OrganizationSwitchResponse,
     summary="Switch the current user's active organization",
+    dependencies=[Depends(check_user_rate_limit("org_switch"))],
 )
 def switch_org(
     payload: OrganizationSwitchRequest,
@@ -143,6 +144,7 @@ def get_org(
     "/{organization_id}",
     response_model=OrganizationResponse,
     summary="Update organization metadata (admin required)",
+    dependencies=[Depends(check_user_rate_limit("org_update"))],
 )
 def update_org(
     organization_id: uuid.UUID,
@@ -248,6 +250,7 @@ def list_invitations(
     "/{organization_id}/invitations/{invitation_id}",
     response_model=MessageResponse,
     summary="Revoke a pending organization invitation (admin required)",
+    dependencies=[Depends(check_user_rate_limit("invite_revoke"))],
 )
 def revoke_invitation(
     organization_id: uuid.UUID,
@@ -289,6 +292,7 @@ def accept_org_invitation(
     "/{organization_id}/members/{membership_id}",
     response_model=OrganizationMemberResponse,
     summary="Update member role (roles:assign) or status (members:manage)",
+    dependencies=[Depends(check_user_rate_limit("member_manage"))],
 )
 def update_member(
     organization_id: uuid.UUID,
@@ -310,6 +314,7 @@ def update_member(
     "/{organization_id}/members/{membership_id}",
     response_model=MessageResponse,
     summary="Remove a member from an organization (admin required)",
+    dependencies=[Depends(check_user_rate_limit("member_manage"))],
 )
 def remove_member(
     organization_id: uuid.UUID,
