@@ -7,6 +7,7 @@ import {
   CSRF_HEADER_NAME,
   CSRF_HEADER_VALUE,
   createApiClient,
+  parseSseFrames,
   resolveApiBaseUrl,
   type UploadProgressInfo,
   type XmlHttpRequestLike,
@@ -557,6 +558,148 @@ describe("api client", () => {
         "POST /api/v1/organizations/org-1/rag/search",
         "POST /api/v1/organizations/org-1/rag/ask",
       ],
+    );
+  });
+
+  it("parses SSE frames across chunks and rejects malformed or unexpected events", () => {
+    const partial = parseSseFrames('event: delta\ndata: {"text":"hi "}\n\nevent: del');
+    assert.deepEqual(partial.events, [{ event: "delta", data: { text: "hi " } }]);
+    assert.equal(partial.remainder, "event: del");
+
+    assert.throws(
+      () => parseSseFrames('event: unknown\ndata: {"x":1}\n\n'),
+      /Unexpected streaming event/,
+    );
+    assert.throws(() => parseSseFrames("event: delta\ndata: {not-json}\n\n"), /malformed/i);
+  });
+
+  it("calls chunk inspection and safe document download APIs", async () => {
+    const seenUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes("/chunks?")) {
+        return jsonResponse({
+          document_id: "d1",
+          original_filename: "a.txt",
+          document_status: "ready",
+          active_generation: 1,
+          items: [],
+          total: 0,
+          limit: 10,
+          offset: 0,
+        });
+      }
+      if (url.includes("/chunks/c1")) {
+        return jsonResponse({
+          document_id: "d1",
+          original_filename: "a.txt",
+          document_status: "ready",
+          active_generation: 1,
+          target_chunk: { id: "c1" },
+          before: [],
+          after: [],
+        });
+      }
+      if (url.endsWith("/download")) {
+        return new Response("file-bytes", {
+          status: 200,
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "Content-Disposition": "attachment; filename=\"fallback.txt\"; filename*=UTF-8''report%20v1.txt",
+          },
+        });
+      }
+      return jsonResponse({}, 404);
+    };
+
+    const client = createApiClient("", mockFetch, { locks: null });
+    client.setAccessToken("tok");
+    await client.listDocumentChunks("org-1", "d1", { limit: 10, offset: 0 });
+    await client.getDocumentChunkContext("org-1", "d1", "c1", 2);
+    const dl = await client.downloadDocument("org-1", "d1", "default.txt");
+    assert.equal(dl.filename, "report v1.txt");
+    assert.equal(await dl.blob.text(), "file-bytes");
+    assert.deepEqual(seenUrls, [
+      "/api/v1/organizations/org-1/documents/d1/chunks?limit=10&offset=0",
+      "/api/v1/organizations/org-1/documents/d1/chunks/c1?context_window=2",
+      "/api/v1/organizations/org-1/documents/d1/download",
+    ]);
+  });
+
+  it("streams SSE events progressively, retries 401 before open, and detects incomplete streams", async () => {
+    const encoder = new TextEncoder();
+    let streamCalls = 0;
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url === "/api/v1/auth/refresh") {
+        return jsonResponse({
+          access_token: "fresh-stream-tok",
+          token_type: "bearer",
+          expires_in: 900,
+          user: { id: "u1", email: "a@b.com", name: "Alice" },
+          organizations: [],
+        });
+      }
+      streamCalls += 1;
+      if (streamCalls === 1) {
+        return jsonResponse({ error: { code: "access_token_expired", message: "Expired" } }, 401);
+      }
+      const sseStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'event: delta\ndata: {"text":"24 "}\n\nevent: delta\ndata: {"text":"months [C1]."}\n\n',
+            ),
+          );
+          controller.enqueue(
+            encoder.encode(
+              'event: verifying\ndata: {"status":"validating_citations"}\n\n' +
+                'event: final\ndata: {"question":"q","answer":"24 months [C1].","citations":[],"insufficient_evidence":false,"verified":true,"replaced":false,"model":"m","retrieved_count":1}\n\n' +
+                'event: done\ndata: {"ok":true}\n\n',
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(sseStream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    };
+
+    const client = createApiClient("", mockFetch, { locks: null });
+    client.setAccessToken("expired-tok");
+    const seen: string[] = [];
+    await client.streamAskKnowledge("org-1", { question: "warranty?" }, (evt) => {
+      seen.push(evt.event);
+    });
+    assert.equal(streamCalls, 2);
+    assert.deepEqual(seen, ["delta", "delta", "verifying", "final", "done"]);
+
+    // Incomplete stream without done/cancelled throws incomplete_stream.
+    const truncatedClient = createApiClient(
+      "",
+      async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(encoder.encode('event: delta\ndata: {"text":"cut off"}\n\n'));
+              controller.close();
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "text/event-stream" } },
+        ),
+      { locks: null },
+    );
+    await assert.rejects(
+      () => truncatedClient.streamAskKnowledge("org-1", { question: "warranty?" }, () => {}),
+      (err: unknown) => {
+        assert.ok(err instanceof ApiClientError);
+        assert.equal(err.code, "incomplete_stream");
+        return true;
+      },
     );
   });
 });

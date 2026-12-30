@@ -88,25 +88,41 @@ test.describe.serial("Nexus AI E2E critical user journeys", () => {
     await expect(docRow).toBeVisible();
     await expect(docRow.getByText("Ready", { exact: true })).toBeVisible({ timeout: 15_000 });
 
-    // Open document details dialog and verify no internal storage key leaks.
+    // Open document details dialog, inspect Chunks tab, verify safe download headers & no storage key leak.
     await docRow.getByRole("button", { name: "Details" }).click();
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText("nomic-embed-text")).toBeVisible();
     await expect(dialog).not.toContainText("storage_key");
+    const downloadPromise = page.waitForEvent("download");
+    const dlResponsePromise = page.waitForResponse((res) =>
+      res.url().includes("/download") && res.request().method() === "GET",
+    );
+    await dialog.getByRole("button", { name: "Download Original" }).click();
+    const dlResponse = await dlResponsePromise;
+    expect(dlResponse.status()).toBe(200);
+    expect(dlResponse.headers()["x-content-type-options"]).toBe("nosniff");
+    expect(dlResponse.headers()["content-disposition"]).toContain("attachment;");
+    await downloadPromise;
+    await dialog.getByRole("tab", { name: /Chunks/ }).click();
+    await expect(dialog.getByText(/Active gen v1/)).toBeVisible();
+    await expect(dialog.getByText(/24 months/).first()).toBeVisible();
     await dialog.getByRole("button", { name: "Close document details" }).click();
 
-    // Grounded Ask Nexus answer renders Cited Answer + clickable citation chip.
+    // Grounded Ask Nexus streaming answer renders Verified Citations + clickable inline [C1] pill.
     const askInput = page.locator("#ask-nexus-input");
     await askInput.fill("What is the standard warranty period?");
     await askInput.press("Enter");
-    await expect(page.getByText("Cited Answer")).toBeVisible();
-    await expect(page.getByText(/24 months \[C1\]/)).toBeVisible();
+    await expect(page.getByText("Verified Citations")).toBeVisible();
+    await expect(page.getByText(/24 months/).first()).toBeVisible();
+    await expect(page.getByText(/do not guarantee semantic entailment/)).toBeVisible();
 
-    // Click citation chip to open source DocumentDetailDialog.
+    // Click citation source button to open DocumentDetailDialog directly on Chunks tab.
     await page.getByRole("button", { name: /\[C1\].*warranty_policy\.txt/ }).click();
-    await expect(page.getByRole("dialog")).toBeVisible();
-    await page.getByRole("button", { name: "Close document details" }).click();
+    const chunkDialog = page.getByRole("dialog");
+    await expect(chunkDialog).toBeVisible();
+    await expect(chunkDialog.getByText("Selected", { exact: true })).toBeVisible();
+    await chunkDialog.getByRole("button", { name: "Close document details" }).click();
 
     // Unrelated query renders Insufficient Evidence badge.
     await askInput.fill("How do I bake sourdough bread on Mars?");
@@ -152,8 +168,8 @@ test.describe.serial("Nexus AI E2E critical user journeys", () => {
     await expect(page.getByText("No documents in this organization yet")).toBeVisible();
     await expect(page.getByText("warranty_policy.txt")).toHaveCount(0);
 
-    // Error state: mock 429 rate_limit_exceeded on /rag/ask.
-    await page.route("**/api/v1/organizations/*/rag/ask", async (route) => {
+    // Error state: mock 429 rate_limit_exceeded on /rag/ask/stream.
+    await page.route("**/api/v1/organizations/*/rag/ask/stream", async (route) => {
       await route.fulfill({
         status: 429,
         headers: { "Content-Type": "application/json", "Retry-After": "12" },
@@ -171,10 +187,10 @@ test.describe.serial("Nexus AI E2E critical user journeys", () => {
     await page.getByRole("button", { name: "Send" }).click();
     await expect(page.getByRole("alert").filter({ hasText: /Rate limit reached.*12s/ })).toBeVisible();
     await expect(page.getByText("Request ID: e2e-req-429")).toBeVisible();
-    await page.unroute("**/api/v1/organizations/*/rag/ask");
+    await page.unroute("**/api/v1/organizations/*/rag/ask/stream");
 
-    // Error state: mock 503 ollama_unreachable on /rag/ask.
-    await page.route("**/api/v1/organizations/*/rag/ask", async (route) => {
+    // Error state: mock 503 ollama_unreachable on /rag/ask/stream.
+    await page.route("**/api/v1/organizations/*/rag/ask/stream", async (route) => {
       await route.fulfill({
         status: 503,
         headers: { "Content-Type": "application/json" },
@@ -192,7 +208,7 @@ test.describe.serial("Nexus AI E2E critical user journeys", () => {
     await expect(
       page.getByRole("alert").filter({ hasText: /Ollama.*unavailable/i }),
     ).toBeVisible();
-    await page.unroute("**/api/v1/organizations/*/rag/ask");
+    await page.unroute("**/api/v1/organizations/*/rag/ask/stream");
 
     // Switch back to Alpha Tenant -> original document reappears.
     const alphaOpt = await page
@@ -203,6 +219,26 @@ test.describe.serial("Nexus AI E2E critical user journeys", () => {
     expect(alphaOpt).toBeTruthy();
     await page.locator("#org-selector").selectOption(alphaOpt!);
     await expect(page.getByText("warranty_policy.txt", { exact: true })).toBeVisible();
+
+    // Streaming cancellation: slow SSE stream shows unverified draft and Stop aborts cleanly.
+    await page.route("**/api/v1/organizations/*/rag/ask/stream", async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      try {
+        await route.fulfill({
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+          body: 'event: delta\ndata: {"text":"Should not win"}\n\n',
+        });
+      } catch {
+        // Expected when Playwright aborts the cancelled request.
+      }
+    });
+    await page.locator("#ask-nexus-input").fill("Test cancel stream");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByRole("button", { name: "Stop" })).toBeVisible();
+    await page.getByRole("button", { name: "Stop" }).click();
+    await expect(page.getByText("Stopped — unverified draft")).toBeVisible();
+    await page.unroute("**/api/v1/organizations/*/rag/ask/stream");
 
     // Invite Viewer user and capture dev token.
     await page.getByPlaceholder("colleague@company.com").fill(viewerEmail);

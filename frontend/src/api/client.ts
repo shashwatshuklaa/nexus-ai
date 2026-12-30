@@ -1,3 +1,4 @@
+import { extractFilenameFromDisposition } from "../state/knowledgeHelpers.ts";
 import {
   createAuthTabSync,
   type AuthTabSync,
@@ -8,6 +9,8 @@ import type {
   AuthSessionResponse,
   CurrentUserResponse,
   DatabaseStatusResponse,
+  DocumentChunkContextResponse,
+  DocumentChunkListResponse,
   DocumentDetailResponse,
   DocumentListResponse,
   DocumentRetryResponse,
@@ -28,8 +31,83 @@ import type {
   RagAskResponse,
   RagQueryPayload,
   RagSearchResponse,
+  RagStreamEvent,
   RegisterPayload,
 } from "../types/api.ts";
+
+const VALID_SSE_EVENTS = new Set([
+  "meta",
+  "delta",
+  "verifying",
+  "final",
+  "error",
+  "cancelled",
+  "done",
+]);
+
+export interface ParsedSseBatch {
+  events: RagStreamEvent[];
+  remainder: string;
+}
+
+/**
+ * Parse complete SSE frames from a raw UTF-8 buffer, returning remaining partial bytes.
+ * Throws on invalid JSON payloads or unexpected event types so callers fail safely.
+ */
+export function parseSseFrames(buffer: string): ParsedSseBatch {
+  const normalized = buffer.replace(/\r\n/g, "\n");
+  const blocks = normalized.split("\n\n");
+  const remainder = blocks.pop() ?? "";
+  const events: RagStreamEvent[] = [];
+
+  for (const rawBlock of blocks) {
+    if (!rawBlock.trim()) {
+      continue;
+    }
+    let eventName = "";
+    const dataLines: string[] = [];
+    for (const line of rawBlock.split("\n")) {
+      if (line.startsWith(":")) {
+        continue;
+      }
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (!eventName && dataLines.length === 0) {
+      continue;
+    }
+    if (!VALID_SSE_EVENTS.has(eventName)) {
+      throw new ApiClientError(
+        `Unexpected streaming event received (${eventName || "unknown"}).`,
+        502,
+        "invalid_stream_event",
+      );
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(dataLines.join("\n"));
+    } catch {
+      throw new ApiClientError(
+        "Malformed JSON payload in streaming response.",
+        502,
+        "invalid_stream_payload",
+      );
+    }
+    if (!parsed || typeof parsed !== "object") {
+      throw new ApiClientError(
+        "Invalid streaming event payload structure.",
+        502,
+        "invalid_stream_payload",
+      );
+    }
+    events.push({ event: eventName, data: parsed } as RagStreamEvent);
+  }
+
+  return { events, remainder };
+}
 
 export const CSRF_HEADER_NAME = "X-Nexus-CSRF";
 export const CSRF_HEADER_VALUE = "1";
@@ -744,8 +822,90 @@ export function createApiClient(
         { method: "DELETE", auth: true },
       );
     },
+    listDocumentChunks(
+      organizationId: string,
+      documentId: string,
+      params: { limit?: number; offset?: number } = {},
+      signal?: AbortSignal,
+    ): Promise<DocumentChunkListResponse> {
+      const query = new URLSearchParams();
+      if (params.limit !== undefined) {
+        query.set("limit", String(params.limit));
+      }
+      if (params.offset !== undefined) {
+        query.set("offset", String(params.offset));
+      }
+      const qs = query.toString();
+      return requestJson<DocumentChunkListResponse>(
+        `/api/v1/organizations/${organizationId}/documents/${documentId}/chunks${qs ? `?${qs}` : ""}`,
+        { auth: true, signal },
+      );
+    },
+    getDocumentChunkContext(
+      organizationId: string,
+      documentId: string,
+      chunkId: string,
+      contextWindow = 1,
+      signal?: AbortSignal,
+    ): Promise<DocumentChunkContextResponse> {
+      const query = new URLSearchParams({ context_window: String(contextWindow) });
+      return requestJson<DocumentChunkContextResponse>(
+        `/api/v1/organizations/${organizationId}/documents/${documentId}/chunks/${chunkId}?${query.toString()}`,
+        { auth: true, signal },
+      );
+    },
+    async downloadDocument(
+      organizationId: string,
+      documentId: string,
+      fallbackFilename = "document",
+      signal?: AbortSignal,
+      retryOnUnauthorized = true,
+    ): Promise<{ blob: Blob; filename: string; contentType: string | null }> {
+      const headers: Record<string, string> = {};
+      if (accessToken) {
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+      const response = await fetchImpl(
+        `${normalizedBase}/api/v1/organizations/${organizationId}/documents/${documentId}/download`,
+        {
+          method: "GET",
+          headers,
+          credentials: "include",
+          signal,
+        },
+      );
+      if (response.status === 401 && retryOnUnauthorized) {
+        try {
+          await refreshSession();
+        } catch (refreshError) {
+          if (
+            refreshError instanceof ApiClientError &&
+            refreshError.status === 401 &&
+            TERMINAL_REFRESH_ERROR_CODES.has(refreshError.code)
+          ) {
+            accessToken = null;
+            sessionExpiredHandler?.(refreshError);
+          }
+          throw refreshError;
+        }
+        return this.downloadDocument(organizationId, documentId, fallbackFilename, signal, false);
+      }
+      if (!response.ok) {
+        throw await parseError(response);
+      }
+      const blob = await response.blob();
+      const filename = extractFilenameFromDisposition(
+        response.headers.get("Content-Disposition"),
+        fallbackFilename,
+      );
+      return {
+        blob,
+        filename,
+        contentType: response.headers.get("Content-Type"),
+      };
+    },
 
-    // Tenant-scoped vector retrieval & grounded RAG
+    // Tenant-scoped hybrid retrieval & grounded RAG (streaming + non-streaming)
     searchKnowledge(
       organizationId: string,
       payload: RagQueryPayload,
@@ -765,6 +925,103 @@ export function createApiClient(
         `/api/v1/organizations/${organizationId}/rag/ask`,
         { method: "POST", body: payload, auth: true, signal },
       );
+    },
+    async streamAskKnowledge(
+      organizationId: string,
+      payload: RagQueryPayload,
+      onEvent: (event: RagStreamEvent) => void,
+      signal?: AbortSignal,
+      retryOnUnauthorized = true,
+    ): Promise<void> {
+      const headers: Record<string, string> = {
+        Accept: "text/event-stream",
+        "Content-Type": "application/json",
+      };
+      if (accessToken) {
+        headers.Authorization = `Bearer ${accessToken}`;
+      }
+      const response = await fetchImpl(
+        `${normalizedBase}/api/v1/organizations/${organizationId}/rag/ask/stream`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          credentials: "include",
+          signal,
+        },
+      );
+      if (response.status === 401 && retryOnUnauthorized) {
+        try {
+          await refreshSession();
+        } catch (refreshError) {
+          if (
+            refreshError instanceof ApiClientError &&
+            refreshError.status === 401 &&
+            TERMINAL_REFRESH_ERROR_CODES.has(refreshError.code)
+          ) {
+            accessToken = null;
+            sessionExpiredHandler?.(refreshError);
+          }
+          throw refreshError;
+        }
+        return this.streamAskKnowledge(organizationId, payload, onEvent, signal, false);
+      }
+      if (!response.ok) {
+        throw await parseError(response);
+      }
+      if (!response.body) {
+        throw new ApiClientError(
+          "Streaming response body was unavailable.",
+          502,
+          "stream_unavailable",
+        );
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buffer = "";
+      let sawTerminal = false;
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          buffer += decoder.decode(value, { stream: true });
+          const parsed = parseSseFrames(buffer);
+          buffer = parsed.remainder;
+          for (const evt of parsed.events) {
+            if (evt.event === "done" || evt.event === "cancelled") {
+              sawTerminal = true;
+            }
+            onEvent(evt);
+          }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim().length > 0) {
+          const trailing = parseSseFrames(`${buffer}\n\n`);
+          for (const evt of trailing.events) {
+            if (evt.event === "done" || evt.event === "cancelled") {
+              sawTerminal = true;
+            }
+            onEvent(evt);
+          }
+        }
+        if (!sawTerminal && !signal?.aborted) {
+          throw new ApiClientError(
+            "Streaming connection ended unexpectedly before verification completed.",
+            502,
+            "incomplete_stream",
+          );
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore already-released reader errors safely.
+        }
+      }
     },
   };
 }

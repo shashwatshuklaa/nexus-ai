@@ -220,9 +220,45 @@ export interface DocumentListResponse {
   offset: number;
 }
 
+export interface DocumentChunkResponse {
+  id: string;
+  document_id: string;
+  chunk_index: number;
+  content: string;
+  char_count: number;
+  page_number: number | null;
+  section_title: string | null;
+  embedding_model: string;
+  created_at: string;
+}
+
+export interface DocumentChunkListResponse {
+  document_id: string;
+  original_filename: string;
+  document_status: DocumentStatus;
+  active_generation: number;
+  items: DocumentChunkResponse[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface DocumentChunkContextResponse {
+  document_id: string;
+  original_filename: string;
+  document_status: DocumentStatus;
+  active_generation: number;
+  target_chunk: DocumentChunkResponse;
+  before: DocumentChunkResponse[];
+  after: DocumentChunkResponse[];
+}
+
+export type RetrievalSource = "dense" | "lexical" | "both";
+
 export interface RagQueryPayload {
   question: string;
   top_k?: number;
+  document_ids?: string[];
 }
 
 export interface RagRetrievedChunk {
@@ -236,6 +272,12 @@ export interface RagRetrievedChunk {
   section_title: string | null;
   cosine_distance: number;
   similarity_score: number;
+  retrieval_source?: RetrievalSource;
+  dense_rank?: number | null;
+  lexical_rank?: number | null;
+  fused_rank?: number;
+  rrf_score?: number | null;
+  lexical_score?: number | null;
 }
 
 export interface RagSearchResponse {
@@ -249,8 +291,11 @@ export interface RagCitation {
   document_id: string;
   original_filename: string;
   chunk_id: string;
+  chunk_index?: number | null;
   page_number: number | null;
   section_title: string | null;
+  excerpt?: string | null;
+  retrieval_source?: RetrievalSource | null;
 }
 
 export interface RagAskResponse {
@@ -258,6 +303,58 @@ export interface RagAskResponse {
   answer: string;
   citations: RagCitation[];
   insufficient_evidence: boolean;
+  verified?: boolean;
   model: string;
   retrieved_count: number;
 }
+
+export interface RagStreamSourceCandidate {
+  citation_id: string;
+  document_id: string;
+  original_filename: string;
+  chunk_id: string;
+  chunk_index: number;
+  page_number: number | null;
+  section_title: string | null;
+  excerpt: string;
+  retrieval_source: RetrievalSource;
+  dense_rank: number | null;
+  lexical_rank: number | null;
+  fused_rank: number;
+  similarity_score: number;
+  rrf_score: number | null;
+}
+
+export interface RagStreamMetaEvent {
+  request_id: string | null;
+  question: string;
+  model: string;
+  retrieved_count: number;
+  sources: RagStreamSourceCandidate[];
+}
+
+export interface RagStreamFinalEvent {
+  question: string;
+  answer: string;
+  citations: RagCitation[];
+  insufficient_evidence: boolean;
+  verified: boolean;
+  replaced: boolean;
+  model: string;
+  retrieved_count: number;
+}
+
+export interface RagStreamErrorEvent {
+  code: string;
+  message: string;
+  request_id?: string | null;
+}
+
+export type RagStreamEvent =
+  | { event: "meta"; data: RagStreamMetaEvent }
+  | { event: "delta"; data: { text: string } }
+  | { event: "verifying"; data: { status: string } }
+  | { event: "final"; data: RagStreamFinalEvent }
+  | { event: "error"; data: RagStreamErrorEvent }
+  | { event: "cancelled"; data: { reason: string } }
+  | { event: "done"; data: { ok: boolean } };

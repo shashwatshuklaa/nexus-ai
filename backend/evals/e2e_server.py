@@ -86,6 +86,30 @@ class _StubOllamaHandler(BaseHTTPRequestHandler):
                 reply = "Full-time employees receive 24 days of paid annual leave [C1]."
             else:
                 reply = "INSUFFICIENT_EVIDENCE"
+            if body.get("stream") is True:
+                words = reply.split(" ")
+                chunks = [
+                    json.dumps(
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": (w + (" " if idx < len(words) - 1 else "")),
+                            },
+                            "done": False,
+                        }
+                    )
+                    for idx, w in enumerate(words)
+                ]
+                chunks.append(
+                    json.dumps({"message": {"role": "assistant", "content": ""}, "done": True})
+                )
+                raw_ndjson = ("\n".join(chunks) + "\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.send_header("Content-Length", str(len(raw_ndjson)))
+                self.end_headers()
+                self.wfile.write(raw_ndjson)
+                return
             self._send_json(200, {"message": {"role": "assistant", "content": reply}})
             return
 

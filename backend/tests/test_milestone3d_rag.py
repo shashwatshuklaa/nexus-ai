@@ -759,8 +759,11 @@ def test_postgres_pgvector_retrieval_isolation_ready_filter_and_explain(tmp_path
                     "document_id": str(doc_a_best),
                     "original_filename": "org-a-leave.txt",
                     "chunk_id": str(chunk_a_best),
+                    "chunk_index": 0,
                     "page_number": 2,
                     "section_title": "Time Off",
+                    "excerpt": "Org A employees receive 24 days of paid vacation.",
+                    "retrieval_source": "both",
                 }
             ]
 

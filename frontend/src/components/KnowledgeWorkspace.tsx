@@ -78,6 +78,10 @@ export function KnowledgeWorkspace({
   const [busyDocId, setBusyDocId] = useState<string | null>(null);
 
   const [selectedDocumentId, setSelectedDocumentId] = useState<string | null>(null);
+  const [selectedChunkId, setSelectedChunkId] = useState<string | null>(null);
+  const [knownReadyDocuments, setKnownReadyDocuments] = useState<
+    Array<{ id: string; original_filename: string }>
+  >([]);
   const [deleteTarget, setDeleteTarget] = useState<DocumentSummaryResponse | null>(null);
   const [isTabVisible, setIsTabVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : document.visibilityState !== "hidden",
@@ -132,6 +136,11 @@ export function KnowledgeWorkspace({
             hasReady: response.items.some((doc) => doc.status === "ready"),
             hasActive: shouldPollDocuments(response.items),
           });
+          setKnownReadyDocuments(
+            response.items
+              .filter((doc) => doc.status === "ready")
+              .map((doc) => ({ id: doc.id, original_filename: doc.original_filename })),
+          );
         }
       } catch (err) {
         if (controller.signal.aborted || !listGuardRef.current.isCurrent(orgId, token)) {
@@ -340,7 +349,9 @@ export function KnowledgeWorkspace({
       setDeleteTarget(null);
       if (selectedDocumentId === target.id) {
         setSelectedDocumentId(null);
+        setSelectedChunkId(null);
       }
+      setKnownReadyDocuments((prev) => prev.filter((doc) => doc.id !== target.id));
       setNotice(`Deleted "${target.original_filename}".`);
       const nextOffset =
         documents.length === 1 && offset >= DEFAULT_DOCUMENT_PAGE_SIZE
@@ -644,7 +655,10 @@ export function KnowledgeWorkspace({
                     <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
-                        onClick={() => setSelectedDocumentId(doc.id)}
+                        onClick={() => {
+                          setSelectedChunkId(null);
+                          setSelectedDocumentId(doc.id);
+                        }}
                         className="cursor-pointer rounded-lg border border-slate-700/80 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-slate-200 transition hover:border-indigo-500/50 hover:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
                       >
                         Details
@@ -711,7 +725,11 @@ export function KnowledgeWorkspace({
           totalDocuments={askTotalDocs}
           hasReadyDocuments={askHasReady}
           hasActiveDocuments={askHasActive}
-          onOpenDocument={(docId) => setSelectedDocumentId(docId)}
+          readyDocuments={knownReadyDocuments}
+          onOpenDocument={(docId, chunkId) => {
+            setSelectedChunkId(chunkId ?? null);
+            setSelectedDocumentId(docId);
+          }}
         />
       </div>
 
@@ -719,7 +737,12 @@ export function KnowledgeWorkspace({
         <DocumentDetailDialog
           organizationId={orgId}
           documentId={selectedDocumentId}
-          onClose={() => setSelectedDocumentId(null)}
+          initialTab={selectedChunkId ? "chunks" : "overview"}
+          initialChunkId={selectedChunkId}
+          onClose={() => {
+            setSelectedDocumentId(null);
+            setSelectedChunkId(null);
+          }}
         />
       )}
 

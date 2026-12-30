@@ -79,8 +79,8 @@ function getOllamaStatus(
 const ROADMAP_ITEMS = [
   { name: "Foundation & Auth", detail: "FastAPI, React/TS, Argon2, JWT, RBAC", status: "Done" },
   { name: "Ingestion & Hybrid RAG", detail: "Safe uploads, pgvector HNSW, FTS+RRF", status: "Done" },
-  { name: "Hardening & Evals (M4)", detail: "Leases, backups, evals, observability", status: "Done" },
-  { name: "Ops & Deployment (M5A)", detail: "Safe reindex, heartbeats, CI, Docker", status: "Active" },
+  { name: "Hardening & Ops (M4–5A)", detail: "Safe reindex, heartbeats, backups, CI", status: "Done" },
+  { name: "Inspection & Streaming (M5B)", detail: "Chunks, safe downloads, hybrid & SSE", status: "Active" },
 ] as const;
 
 function Dashboard({ onLogout }: { onLogout: () => Promise<void> }) {
@@ -192,7 +192,7 @@ function Dashboard({ onLogout }: { onLogout: () => Promise<void> }) {
             <div className="flex items-center gap-2.5">
               <h1 className="text-xl font-semibold tracking-tight text-white">Nexus AI</h1>
               <span className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
-                Milestone 5A
+                Milestone 5B
               </span>
             </div>
             <p className="text-sm text-slate-400">Enterprise AI Knowledge Assistant</p>

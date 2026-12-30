@@ -2,9 +2,12 @@
 
 import contextlib
 import logging
+import re
 import uuid
 from collections.abc import Iterable
 from datetime import UTC, datetime
+from typing import BinaryIO
+from urllib.parse import quote
 
 from fastapi import status
 from sqlalchemy import delete, func, select
@@ -15,6 +18,9 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.models.entities import Document, DocumentChunk, IngestionJob, User
 from app.schemas.document import (
+    DocumentChunkContextResponse,
+    DocumentChunkListResponse,
+    DocumentChunkResponse,
     DocumentDetailResponse,
     DocumentListResponse,
     DocumentRetryResponse,
@@ -22,11 +28,12 @@ from app.schemas.document import (
     DocumentUploadResponse,
     IngestionJobSummaryResponse,
 )
-from app.services.document_validation import validate_and_store_upload
+from app.services.document_validation import sanitize_display_filename, validate_and_store_upload
 from app.services.storage import LocalDocumentStorage
 
 logger = logging.getLogger(__name__)
 _ACTIVE_JOB_STATUSES = ("queued", "running")
+_DISPOSITION_UNSAFE_RE = re.compile(r'[\x00-\x1f\x7f"\\;]+')
 
 
 def _utcnow() -> datetime:
@@ -429,3 +436,191 @@ def delete_document(
         "Document deleted",
         extra={"organization_id": str(organization_id), "document_id": str(document_id)},
     )
+
+
+def to_chunk_response(chunk: DocumentChunk) -> DocumentChunkResponse:
+    return DocumentChunkResponse(
+        id=chunk.id,
+        document_id=chunk.document_id,
+        chunk_index=chunk.chunk_index,
+        content=chunk.content,
+        char_count=chunk.char_count,
+        page_number=chunk.page_number,
+        section_title=chunk.section_title,
+        embedding_model=chunk.embedding_model,
+        created_at=_ensure_utc(chunk.created_at),
+    )
+
+
+def _get_org_document_or_404(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    document_id: uuid.UUID,
+) -> Document:
+    document = db.scalar(
+        select(Document).where(
+            Document.id == document_id,
+            Document.organization_id == organization_id,
+        )
+    )
+    if document is None:
+        raise AppError(
+            "Document not found in this organization.",
+            code="document_not_found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    return document
+
+
+def list_document_chunks(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    document_id: uuid.UUID,
+    limit: int = 20,
+    offset: int = 0,
+) -> DocumentChunkListResponse:
+    """List paginated active-generation chunks for a tenant-scoped document."""
+    document = _get_org_document_or_404(
+        db,
+        organization_id=organization_id,
+        document_id=document_id,
+    )
+    if document.status != "ready":
+        # Never expose partial ingestion or staging reindex chunks on non-ready documents.
+        return DocumentChunkListResponse(
+            document_id=document.id,
+            original_filename=document.original_filename,
+            document_status=document.status,  # type: ignore[arg-type]
+            active_generation=document.active_generation,
+            items=[],
+            total=0,
+            limit=limit,
+            offset=offset,
+        )
+
+    conditions = (
+        DocumentChunk.organization_id == organization_id,
+        DocumentChunk.document_id == document.id,
+        DocumentChunk.generation == document.active_generation,
+    )
+    total = int(db.scalar(select(func.count(DocumentChunk.id)).where(*conditions)) or 0)
+    rows = list(
+        db.scalars(
+            select(DocumentChunk)
+            .where(*conditions)
+            .order_by(DocumentChunk.chunk_index.asc())
+            .offset(offset)
+            .limit(limit)
+        ).all()
+    )
+    return DocumentChunkListResponse(
+        document_id=document.id,
+        original_filename=document.original_filename,
+        document_status=document.status,  # type: ignore[arg-type]
+        active_generation=document.active_generation,
+        items=[to_chunk_response(row) for row in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+def get_document_chunk_context(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    document_id: uuid.UUID,
+    chunk_id: uuid.UUID,
+    context_window: int = 1,
+) -> DocumentChunkContextResponse:
+    """Return one active-generation chunk plus bounded adjacent chunks from the same doc."""
+    document = _get_org_document_or_404(
+        db,
+        organization_id=organization_id,
+        document_id=document_id,
+    )
+    if document.status != "ready":
+        raise AppError(
+            "Chunk not found in this document.",
+            code="chunk_not_found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    safe_window = max(0, min(context_window, 3))
+    target = db.scalar(
+        select(DocumentChunk).where(
+            DocumentChunk.id == chunk_id,
+            DocumentChunk.organization_id == organization_id,
+            DocumentChunk.document_id == document.id,
+            DocumentChunk.generation == document.active_generation,
+        )
+    )
+    if target is None:
+        raise AppError(
+            "Chunk not found in this document.",
+            code="chunk_not_found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+
+    lower = max(0, target.chunk_index - safe_window)
+    upper = target.chunk_index + safe_window
+    neighbors = list(
+        db.scalars(
+            select(DocumentChunk)
+            .where(
+                DocumentChunk.organization_id == organization_id,
+                DocumentChunk.document_id == document.id,
+                DocumentChunk.generation == document.active_generation,
+                DocumentChunk.chunk_index >= lower,
+                DocumentChunk.chunk_index <= upper,
+            )
+            .order_by(DocumentChunk.chunk_index.asc())
+        ).all()
+    )
+    before = [to_chunk_response(c) for c in neighbors if c.chunk_index < target.chunk_index]
+    after = [to_chunk_response(c) for c in neighbors if c.chunk_index > target.chunk_index]
+    return DocumentChunkContextResponse(
+        document_id=document.id,
+        original_filename=document.original_filename,
+        document_status=document.status,  # type: ignore[arg-type]
+        active_generation=document.active_generation,
+        target_chunk=to_chunk_response(target),
+        before=before,
+        after=after,
+    )
+
+
+def build_safe_content_disposition(raw_filename: str | None) -> str:
+    """Build an RFC 5987 `attachment` Content-Disposition header immune to header injection."""
+    cleaned = sanitize_display_filename(raw_filename)
+    cleaned = _DISPOSITION_UNSAFE_RE.sub("_", cleaned).strip()
+    if not cleaned or cleaned in (".", ".."):
+        cleaned = "document"
+    ascii_fallback = "".join(ch if 32 <= ord(ch) <= 126 else "_" for ch in cleaned).strip(". ")
+    if not ascii_fallback:
+        ascii_fallback = "document"
+    ascii_fallback = ascii_fallback[:180]
+    utf8_encoded = quote(cleaned, safe="")
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{utf8_encoded}"
+
+
+def open_document_download(
+    db: Session,
+    *,
+    storage: LocalDocumentStorage,
+    organization_id: uuid.UUID,
+    document_id: uuid.UUID,
+) -> tuple[Document, BinaryIO, int]:
+    """Authorize tenant scope and open a document via safe `O_NOFOLLOW` descriptor."""
+    document = _get_org_document_or_404(
+        db,
+        organization_id=organization_id,
+        document_id=document_id,
+    )
+    handle, size_bytes = storage.open_read_handle(
+        document.storage_key,
+        organization_id=organization_id,
+    )
+    return document, handle, size_bytes

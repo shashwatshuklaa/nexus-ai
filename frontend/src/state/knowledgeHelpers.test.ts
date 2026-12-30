@@ -12,9 +12,12 @@ import {
   canWriteKnowledge,
   createStaleGuard,
   DEFAULT_MAX_UPLOAD_BYTES,
+  extractFilenameFromDisposition,
   formatCitationMeta,
   formatFileSize,
   formatKnowledgeApiError,
+  formatRankSummary,
+  formatRetrievalSourceLabel,
   getDocumentStatusMeta,
   getPaginationRange,
   MAX_RAG_QUESTION_CHARS,
@@ -136,14 +139,40 @@ describe("knowledge workspace helpers", () => {
     assert.equal(shouldPollDocuments([{ status: "processing" }]), true);
   });
 
-  it("formats citation metadata only when page or section values exist", () => {
+  it("formats citation metadata only when page, chunk, or section values exist", () => {
     assert.equal(
       formatCitationMeta({ page_number: 3, section_title: "Security Policy" }),
       "Page 3 · Security Policy",
     );
+    assert.equal(
+      formatCitationMeta({ page_number: 2, chunk_index: 0, section_title: "Intro" }),
+      "Page 2 · Chunk 1 · Intro",
+    );
     assert.equal(formatCitationMeta({ page_number: 1, section_title: null }), "Page 1");
     assert.equal(formatCitationMeta({ page_number: null, section_title: "Overview" }), "Overview");
     assert.equal(formatCitationMeta({ page_number: null, section_title: "   " }), "");
+  });
+
+  it("formats retrieval provenance, rank summaries, and RFC 5987 download filenames", () => {
+    assert.equal(formatRetrievalSourceLabel("both"), "Hybrid");
+    assert.equal(formatRetrievalSourceLabel("lexical"), "Lexical");
+    assert.equal(formatRetrievalSourceLabel("dense"), "Dense");
+    assert.equal(
+      formatRankSummary({ fused_rank: 1, dense_rank: 3, lexical_rank: 1 }),
+      "F#1 · D#3 · L#1",
+    );
+    assert.equal(formatRankSummary({ fused_rank: 2, dense_rank: null, lexical_rank: 1 }), "F#2 · L#1");
+    assert.equal(
+      extractFilenameFromDisposition(
+        'attachment; filename="fallback.pdf"; filename*=UTF-8\'\'handbook%20v2.pdf',
+      ),
+      "handbook v2.pdf",
+    );
+    assert.equal(
+      extractFilenameFromDisposition('attachment; filename="../secret.txt"'),
+      ".._secret.txt",
+    );
+    assert.equal(extractFilenameFromDisposition(null, "default.bin"), "default.bin");
   });
 
   it("validates Ask Nexus questions and keyboard submission rules", () => {
@@ -280,6 +309,7 @@ describe("knowledge workspace helpers", () => {
       "src/components/KnowledgeWorkspace.tsx",
       "src/components/AskNexusPanel.tsx",
       "src/components/DocumentDetailDialog.tsx",
+      "src/components/SafeMarkdown.tsx",
     ];
     for (const relPath of files) {
       const source = readFileSync(resolve(process.cwd(), relPath), "utf-8");

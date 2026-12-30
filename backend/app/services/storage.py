@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from fastapi import status
 
@@ -239,14 +240,17 @@ class LocalDocumentStorage:
             max_bytes=max(1, effective_max),
         )
 
-    def read_bytes(
+    def open_read_handle(
         self,
         storage_key: str,
         *,
         organization_id: uuid.UUID | None = None,
-        max_bytes: int | None = None,
-    ) -> bytes:
-        """Safely read a stored document without following symlinks."""
+    ) -> tuple[BinaryIO, int]:
+        """Safely open a regular stored file with `O_NOFOLLOW` and return `(handle, size_bytes)`.
+
+        Eliminates path-stat/open TOCTOU races by inspecting `os.fstat` on the opened FD.
+        Caller owns closing the returned file object.
+        """
         path = self._resolve_key(storage_key, organization_id=organization_id)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -265,14 +269,51 @@ class LocalDocumentStorage:
             ) from exc
 
         try:
-            with os.fdopen(fd, "rb") as handle:
-                st = os.fstat(handle.fileno())
-                if not stat.S_ISREG(st.st_mode):
-                    raise AppError(
-                        "Stored document path is not a regular file.",
-                        code="storage_access_denied",
-                        status_code=status.HTTP_403_FORBIDDEN,
-                    )
+            handle = os.fdopen(fd, "rb")
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise AppError(
+                "Unable to access stored document file.",
+                code="storage_access_denied",
+                status_code=status.HTTP_403_FORBIDDEN,
+            ) from exc
+
+        try:
+            st = os.fstat(handle.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                handle.close()
+                raise AppError(
+                    "Stored document path is not a regular file.",
+                    code="storage_access_denied",
+                    status_code=status.HTTP_403_FORBIDDEN,
+                )
+            return handle, int(st.st_size)
+        except AppError:
+            raise
+        except OSError as exc:
+            with contextlib.suppress(OSError):
+                handle.close()
+            raise AppError(
+                "Unable to inspect stored document file.",
+                code="storage_read_error",
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ) from exc
+
+    def read_bytes(
+        self,
+        storage_key: str,
+        *,
+        organization_id: uuid.UUID | None = None,
+        max_bytes: int | None = None,
+    ) -> bytes:
+        """Safely read a stored document without following symlinks."""
+        handle, _size_bytes = self.open_read_handle(
+            storage_key,
+            organization_id=organization_id,
+        )
+        try:
+            with handle:
                 if max_bytes is not None:
                     data = handle.read(max_bytes + 1)
                     if len(data) > max_bytes:

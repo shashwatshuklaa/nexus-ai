@@ -80,3 +80,42 @@ class DocumentListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class DocumentChunkResponse(BaseModel):
+    """Active-generation document chunk view (never exposes embeddings or storage keys)."""
+
+    id: uuid.UUID
+    document_id: uuid.UUID
+    chunk_index: int
+    content: str
+    char_count: int
+    page_number: int | None = None
+    section_title: str | None = None
+    embedding_model: str
+    created_at: datetime
+
+
+class DocumentChunkListResponse(BaseModel):
+    """Paginated active-generation chunks for one organization-scoped document."""
+
+    document_id: uuid.UUID
+    original_filename: str
+    document_status: DocumentStatus
+    active_generation: int
+    items: list[DocumentChunkResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class DocumentChunkContextResponse(BaseModel):
+    """Selected active-generation chunk with bounded adjacent context."""
+
+    document_id: uuid.UUID
+    original_filename: str
+    document_status: DocumentStatus
+    active_generation: int
+    target_chunk: DocumentChunkResponse
+    before: list[DocumentChunkResponse]
+    after: list[DocumentChunkResponse]

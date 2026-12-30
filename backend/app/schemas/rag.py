@@ -1,10 +1,13 @@
-"""Request and response schemas for tenant-scoped vector search and grounded RAG."""
+"""Request and response schemas for tenant-scoped hybrid search, citations, and streaming RAG."""
 
 import uuid
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 MAX_RAG_QUESTION_CHARS = 2000
+MAX_RAG_DOCUMENT_SCOPE_IDS = 50
+RetrievalSource = Literal["dense", "lexical", "both"]
 
 
 class RagQueryRequest(BaseModel):
@@ -14,10 +17,14 @@ class RagQueryRequest(BaseModel):
 
     question: str = Field(..., min_length=1, max_length=MAX_RAG_QUESTION_CHARS)
     top_k: int | None = Field(default=None, ge=1, le=50)
+    document_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        max_length=MAX_RAG_DOCUMENT_SCOPE_IDS,
+    )
 
 
 class RagRetrievedChunk(BaseModel):
-    """Retrieved document chunk with source metadata (never exposes embeddings or paths)."""
+    """Retrieved document chunk with provenance metadata (never exposes embeddings or paths)."""
 
     citation_id: str
     chunk_id: uuid.UUID
@@ -29,10 +36,16 @@ class RagRetrievedChunk(BaseModel):
     section_title: str | None = None
     cosine_distance: float
     similarity_score: float
+    retrieval_source: RetrievalSource = "dense"
+    dense_rank: int | None = None
+    lexical_rank: int | None = None
+    fused_rank: int = 1
+    rrf_score: float | None = None
+    lexical_score: float | None = None
 
 
 class RagSearchResponse(BaseModel):
-    """Semantic search response for an organization's ready documents."""
+    """Hybrid search response for an organization's ready documents."""
 
     question: str
     top_k: int
@@ -46,8 +59,11 @@ class RagCitation(BaseModel):
     document_id: uuid.UUID
     original_filename: str
     chunk_id: uuid.UUID
+    chunk_index: int | None = None
     page_number: int | None = None
     section_title: str | None = None
+    excerpt: str | None = None
+    retrieval_source: RetrievalSource | None = None
 
 
 class RagAskResponse(BaseModel):
@@ -57,5 +73,6 @@ class RagAskResponse(BaseModel):
     answer: str
     citations: list[RagCitation]
     insufficient_evidence: bool
+    verified: bool = False
     model: str
     retrieved_count: int

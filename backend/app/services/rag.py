@@ -35,6 +35,7 @@ _FTS_TRANSLATE_FROM = "-_/:."
 _FTS_TRANSLATE_TO = "     "
 _FTS_MAX_QUERY_TOKENS = 16
 _HYBRID_MIN_CANDIDATES = 20
+_CITATION_EXCERPT_MAX_CHARS = 240
 _HNSW_ITERATIVE_SCAN_MIN_VERSION = (0, 8, 0)
 _pgvector_iterative_scan_cache: weakref.WeakKeyDictionary[Engine, bool] = (
     weakref.WeakKeyDictionary()
@@ -279,6 +280,125 @@ def format_query_text_for_embedding(question: str, *, settings: Settings) -> str
     return f"{settings.embed_prefix_query}{question}"
 
 
+def extract_query_code_tokens(question: str) -> list[str]:
+    """Extract normalized identifier/code tokens (e.g. `ERR-4042`, `INV-2026-0891`).
+
+    Plain numbers/years alone are excluded so generic date mentions cannot bypass the
+    dense similarity floor.
+    """
+    codes: list[str] = []
+    seen: set[str] = set()
+    for match in _LEX_TOKEN_RE.finditer(question):
+        tok = match.group(0).lower()
+        if tok in seen or tok in _LEX_STOPWORDS or len(tok) < 3:
+            continue
+        has_digit = any(ch.isdigit() for ch in tok)
+        has_alpha = any(ch.isalpha() for ch in tok)
+        has_sep = any(sep in tok for sep in _FTS_TRANSLATE_FROM)
+        if has_digit and has_alpha and (has_sep or len(tok) >= 4):
+            seen.add(tok)
+            codes.append(tok)
+    return codes
+
+
+def _chunk_contains_exact_code(chunk: RagRetrievedChunk, code_tokens: Sequence[str]) -> bool:
+    if not code_tokens:
+        return False
+    haystack = f"{chunk.section_title or ''} {chunk.content}".lower()
+    for code in code_tokens:
+        pattern = rf"(?:^|[^a-z0-9]){re.escape(code)}(?:$|[^a-z0-9])"
+        if re.search(pattern, haystack):
+            return True
+    return False
+
+
+def select_sufficient_chunks(
+    question: str,
+    retrieved_chunks: Sequence[RagRetrievedChunk],
+    *,
+    min_similarity: float,
+    lexical_min_score: float = 0.1,
+    lexical_min_similarity: float = 0.35,
+) -> list[RagRetrievedChunk]:
+    """Hybrid-aware sufficiency gate preserving conservative refusals.
+
+    A chunk passes when EITHER:
+    1. Its cosine similarity meets the dense floor (`>= min_similarity`), OR
+    2. It is a lexical/hybrid hit meeting both the lower semantic safety floor
+       (`>= lexical_min_similarity`) and `lexical_score >= lexical_min_score`, AND
+       it contains an exact identifier/code token from the query.
+    """
+    code_tokens = extract_query_code_tokens(question)
+    sufficient: list[RagRetrievedChunk] = []
+    for chunk in retrieved_chunks:
+        if chunk.similarity_score >= min_similarity:
+            sufficient.append(chunk)
+            continue
+        if (
+            code_tokens
+            and chunk.retrieval_source in ("lexical", "both")
+            and chunk.similarity_score >= lexical_min_similarity
+            and chunk.lexical_score is not None
+            and chunk.lexical_score >= lexical_min_score
+            and _chunk_contains_exact_code(chunk, code_tokens)
+        ):
+            sufficient.append(chunk)
+    return sufficient
+
+
+def _build_citation_excerpt(content: str, *, max_chars: int = _CITATION_EXCERPT_MAX_CHARS) -> str:
+    compact = _WHITESPACE_RE.sub(" ", content).strip()
+    if len(compact) <= max_chars:
+        return compact
+    sliced = compact[:max_chars]
+    last_space = sliced.rfind(" ")
+    if last_space >= max_chars // 2:
+        sliced = sliced[:last_space]
+    return sliced.rstrip(" ,;:") + "…"
+
+
+def _validate_and_normalize_document_scope(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    document_ids: Sequence[uuid.UUID] | None,
+) -> list[uuid.UUID] | None:
+    """Validate optional document-ID scoping without leaking foreign-document existence."""
+    if document_ids is None:
+        return None
+    unique_ids = list(dict.fromkeys(document_ids))
+    if not unique_ids:
+        raise AppError(
+            "document_ids must not be empty when provided.",
+            code="invalid_document_scope",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+    if len(unique_ids) > 50:
+        raise AppError(
+            "document_ids must not exceed 50 entries.",
+            code="invalid_document_scope",
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        )
+
+    found_ids = set(
+        db.scalars(
+            select(Document.id).where(
+                Document.organization_id == organization_id,
+                Document.id.in_(unique_ids),
+                Document.status == "ready",
+            )
+        ).all()
+    )
+    if len(found_ids) != len(unique_ids):
+        # Uniform 404 prevents probing whether an ID exists in another tenant or is non-ready.
+        raise AppError(
+            "One or more requested documents were not found in this organization.",
+            code="document_not_found",
+            status_code=status.HTTP_404_NOT_FOUND,
+        )
+    return unique_ids
+
+
 def build_or_tsquery_strings(question: str) -> tuple[str, str]:
     """Build parameterized PostgreSQL OR `to_tsquery` strings `(simple_q, english_q)`.
 
@@ -473,8 +593,11 @@ def extract_and_validate_citations(
             document_id=allowed_by_id[cid].document_id,
             original_filename=allowed_by_id[cid].original_filename,
             chunk_id=allowed_by_id[cid].chunk_id,
+            chunk_index=allowed_by_id[cid].chunk_index,
             page_number=allowed_by_id[cid].page_number,
             section_title=allowed_by_id[cid].section_title,
+            excerpt=_build_citation_excerpt(allowed_by_id[cid].content),
+            retrieval_source=allowed_by_id[cid].retrieval_source,
         )
         for cid in cited_ids
     ]
@@ -489,12 +612,18 @@ def retrieve_relevant_chunks(
     settings: Settings,
     ollama_service: OllamaService,
     top_k: int | None = None,
+    document_ids: Sequence[uuid.UUID] | None = None,
     metrics: AppMetrics | None = None,
 ) -> tuple[str, int, list[RagRetrievedChunk]]:
     """Embed question and run strictly tenant-scoped hybrid/dense pgvector retrieval."""
     retrieval_started = time.perf_counter()
     normalized_question = normalize_and_validate_question(question)
     effective_top_k = resolve_top_k(top_k, settings)
+    scoped_doc_ids = _validate_and_normalize_document_scope(
+        db,
+        organization_id=organization_id,
+        document_ids=document_ids,
+    )
 
     bind = db.get_bind()
     if bind.dialect.name != "postgresql":
@@ -519,13 +648,18 @@ def retrieve_relevant_chunks(
     distance_expr = DocumentChunk.embedding.cosine_distance(query_embedding).label(
         "cosine_distance"
     )
-    base_where = (
+    base_where_list = [
         DocumentChunk.organization_id == organization_id,
         Document.organization_id == organization_id,
         Document.status == "ready",
         DocumentChunk.generation == Document.active_generation,
         DocumentChunk.embedding_model == settings.ollama_embed_model,
-    )
+    ]
+    if scoped_doc_ids is not None:
+        base_where_list.append(DocumentChunk.document_id.in_(scoped_doc_ids))
+        base_where_list.append(Document.id.in_(scoped_doc_ids))
+    base_where = tuple(base_where_list)
+
     use_hybrid = settings.rag_hybrid_enabled
     candidate_limit = (
         max(effective_top_k * 3, _HYBRID_MIN_CANDIDATES) if use_hybrid else effective_top_k
@@ -566,9 +700,16 @@ def retrieve_relevant_chunks(
     fts_ms = 0.0
     lex_count = 0
 
+    dense_ranks: dict[uuid.UUID, int] = {}
+    lex_ranks: dict[uuid.UUID, int] = {}
+    lex_scores: dict[uuid.UUID, float] = {}
+    rrf_scores: dict[uuid.UUID, float] = {}
+
     if not use_hybrid:
         db.rollback()
         selected_rows = dense_rows
+        for rank, row in enumerate(dense_rows, start=1):
+            dense_ranks[row.id] = rank
     else:
         simple_q_str, english_q_str = build_or_tsquery_strings(normalized_question)
         lex_rows = []
@@ -628,9 +769,6 @@ def retrieve_relevant_chunks(
         db.rollback()
 
         rrf_k = settings.rag_rrf_k
-        rrf_scores: dict[uuid.UUID, float] = {}
-        lex_ranks: dict[uuid.UUID, int] = {}
-        dense_ranks: dict[uuid.UUID, int] = {}
         row_by_id: dict[uuid.UUID, object] = {}
         for rank, row in enumerate(dense_rows, start=1):
             rrf_scores[row.id] = rrf_scores.get(row.id, 0.0) + 1.0 / (rrf_k + rank)
@@ -639,6 +777,7 @@ def retrieve_relevant_chunks(
         for rank, row in enumerate(lex_rows, start=1):
             rrf_scores[row.id] = rrf_scores.get(row.id, 0.0) + 1.0 / (rrf_k + rank)
             lex_ranks[row.id] = rank
+            lex_scores[row.id] = float(row.lex_score)
             row_by_id[row.id] = row
 
         # Break exact RRF ties deterministically in favor of stronger lexical rank
@@ -659,6 +798,14 @@ def retrieve_relevant_chunks(
     for idx, row in enumerate(selected_rows, start=1):
         distance = max(0.0, min(2.0, float(row.cosine_distance)))
         similarity = max(-1.0, min(1.0, 1.0 - distance))
+        d_rank = dense_ranks.get(row.id)
+        l_rank = lex_ranks.get(row.id)
+        if d_rank is not None and l_rank is not None:
+            source = "both"
+        elif l_rank is not None:
+            source = "lexical"
+        else:
+            source = "dense"
         results.append(
             RagRetrievedChunk(
                 citation_id=f"C{idx}",
@@ -671,6 +818,12 @@ def retrieve_relevant_chunks(
                 section_title=row.section_title,
                 cosine_distance=round(distance, 6),
                 similarity_score=round(similarity, 6),
+                retrieval_source=source,
+                dense_rank=d_rank,
+                lexical_rank=l_rank,
+                fused_rank=idx,
+                rrf_score=round(rrf_scores[row.id], 6) if row.id in rrf_scores else None,
+                lexical_score=round(lex_scores[row.id], 6) if row.id in lex_scores else None,
             )
         )
     retrieval_ms = round((time.perf_counter() - retrieval_started) * 1000.0, 2)
@@ -681,6 +834,7 @@ def retrieve_relevant_chunks(
         extra={
             "organization_id": str(organization_id),
             "hybrid_enabled": use_hybrid,
+            "scoped_document_count": len(scoped_doc_ids) if scoped_doc_ids is not None else None,
             "top_k": effective_top_k,
             "dense_count": len(dense_rows),
             "fts_count": lex_count,
@@ -703,9 +857,10 @@ def search_knowledge_base(
     settings: Settings,
     ollama_service: OllamaService,
     top_k: int | None = None,
+    document_ids: Sequence[uuid.UUID] | None = None,
     metrics: AppMetrics | None = None,
 ) -> RagSearchResponse:
-    """Return top-k organization-scoped document chunks ordered by retrieval relevance."""
+    """Return top-k organization-scoped document chunks ranked by retrieval relevance."""
     if metrics is not None:
         metrics.inc("rag_search_total")
     normalized_question, effective_top_k, results = retrieve_relevant_chunks(
@@ -715,6 +870,7 @@ def search_knowledge_base(
         settings=settings,
         ollama_service=ollama_service,
         top_k=top_k,
+        document_ids=document_ids,
         metrics=metrics,
     )
     return RagSearchResponse(
@@ -724,7 +880,7 @@ def search_knowledge_base(
     )
 
 
-def ask_knowledge_base(
+def prepare_grounded_ask(
     db: Session,
     *,
     organization_id: uuid.UUID,
@@ -732,13 +888,14 @@ def ask_knowledge_base(
     settings: Settings,
     ollama_service: OllamaService,
     top_k: int | None = None,
+    document_ids: Sequence[uuid.UUID] | None = None,
     min_similarity: float | None = None,
     metrics: AppMetrics | None = None,
-) -> RagAskResponse:
-    """Retrieve tenant-scoped chunks and generate a grounded, citation-validated answer."""
-    ask_started = time.perf_counter()
-    if metrics is not None:
-        metrics.inc("rag_ask_total")
+) -> tuple[str, list[dict[str, str]], list[RagRetrievedChunk], int]:
+    """Retrieve, apply hybrid sufficiency gate, and build prompt-hardened messages.
+
+    Shared by both `/rag/ask` and `/rag/ask/stream`.
+    """
     effective_min_similarity = (
         settings.rag_min_similarity if min_similarity is None else min_similarity
     )
@@ -749,23 +906,68 @@ def ask_knowledge_base(
         settings=settings,
         ollama_service=ollama_service,
         top_k=top_k,
+        document_ids=document_ids,
         metrics=metrics,
     )
-
-    relevant_chunks = [
-        chunk for chunk in retrieved_chunks if chunk.similarity_score >= effective_min_similarity
-    ]
+    relevant_chunks = select_sufficient_chunks(
+        normalized_question,
+        retrieved_chunks,
+        min_similarity=effective_min_similarity,
+        lexical_min_score=settings.rag_hybrid_lexical_min_score,
+        lexical_min_similarity=settings.rag_hybrid_lexical_min_similarity,
+    )
     if not relevant_chunks:
+        return normalized_question, [], [], len(retrieved_chunks)
+
+    messages, included_chunks = build_grounded_messages(
+        normalized_question,
+        relevant_chunks,
+        max_context_chars=settings.rag_max_context_chars,
+    )
+    return normalized_question, messages, included_chunks, len(retrieved_chunks)
+
+
+def ask_knowledge_base(
+    db: Session,
+    *,
+    organization_id: uuid.UUID,
+    question: str,
+    settings: Settings,
+    ollama_service: OllamaService,
+    top_k: int | None = None,
+    document_ids: Sequence[uuid.UUID] | None = None,
+    min_similarity: float | None = None,
+    metrics: AppMetrics | None = None,
+) -> RagAskResponse:
+    """Retrieve tenant-scoped chunks and generate a grounded, citation-validated answer."""
+    ask_started = time.perf_counter()
+    if metrics is not None:
+        metrics.inc("rag_ask_total")
+    effective_min_similarity = (
+        settings.rag_min_similarity if min_similarity is None else min_similarity
+    )
+    normalized_question, messages, included_chunks, retrieved_count = prepare_grounded_ask(
+        db,
+        organization_id=organization_id,
+        question=question,
+        settings=settings,
+        ollama_service=ollama_service,
+        top_k=top_k,
+        document_ids=document_ids,
+        min_similarity=effective_min_similarity,
+        metrics=metrics,
+    )
+    if not included_chunks:
         if metrics is not None:
             metrics.inc("rag_insufficient_evidence_total")
             metrics.observe_ms(
                 "rag_ask_total", round((time.perf_counter() - ask_started) * 1000.0, 2)
             )
         logger.info(
-            "RAG ask short-circuited due to insufficient similarity",
+            "RAG ask short-circuited due to insufficient evidence",
             extra={
                 "organization_id": str(organization_id),
-                "retrieved_count": len(retrieved_chunks),
+                "retrieved_count": retrieved_count,
                 "min_similarity": effective_min_similarity,
                 "insufficient_evidence": True,
                 "model": settings.ollama_chat_model,
@@ -776,25 +978,9 @@ def ask_knowledge_base(
             answer=INSUFFICIENT_EVIDENCE_MESSAGE,
             citations=[],
             insufficient_evidence=True,
+            verified=False,
             model=settings.ollama_chat_model,
-            retrieved_count=len(retrieved_chunks),
-        )
-
-    messages, included_chunks = build_grounded_messages(
-        normalized_question,
-        relevant_chunks,
-        max_context_chars=settings.rag_max_context_chars,
-    )
-    if not included_chunks:
-        if metrics is not None:
-            metrics.inc("rag_insufficient_evidence_total")
-        return RagAskResponse(
-            question=normalized_question,
-            answer=INSUFFICIENT_EVIDENCE_MESSAGE,
-            citations=[],
-            insufficient_evidence=True,
-            model=settings.ollama_chat_model,
-            retrieved_count=len(retrieved_chunks),
+            retrieved_count=retrieved_count,
         )
 
     t_gen = time.perf_counter()
@@ -819,7 +1005,7 @@ def ask_knowledge_base(
         extra={
             "organization_id": str(organization_id),
             "model": settings.ollama_chat_model,
-            "retrieved_count": len(retrieved_chunks),
+            "retrieved_count": retrieved_count,
             "included_context_count": len(included_chunks),
             "citation_count": len(citations),
             "insufficient_evidence": insufficient,
@@ -832,6 +1018,7 @@ def ask_knowledge_base(
         answer=answer,
         citations=citations,
         insufficient_evidence=insufficient,
+        verified=not insufficient and bool(citations),
         model=settings.ollama_chat_model,
-        retrieved_count=len(retrieved_chunks),
+        retrieved_count=retrieved_count,
     )

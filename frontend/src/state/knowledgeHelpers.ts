@@ -140,15 +140,79 @@ export function canDeleteDocument(organization: OrganizationMembershipSummary | 
   return canWriteKnowledge(organization);
 }
 
-export function formatCitationMeta(citation: Pick<RagCitation, "page_number" | "section_title">): string {
+export function formatCitationMeta(
+  citation: Pick<RagCitation, "page_number" | "section_title" | "chunk_index">,
+): string {
   const parts: string[] = [];
   if (citation.page_number !== null) {
     parts.push(`Page ${citation.page_number}`);
+  }
+  if (citation.chunk_index !== undefined && citation.chunk_index !== null) {
+    parts.push(`Chunk ${citation.chunk_index + 1}`);
   }
   if (citation.section_title && citation.section_title.trim().length > 0) {
     parts.push(citation.section_title.trim());
   }
   return parts.join(" · ");
+}
+
+export function formatRetrievalSourceLabel(source?: "dense" | "lexical" | "both" | null): string {
+  switch (source) {
+    case "both":
+      return "Hybrid";
+    case "lexical":
+      return "Lexical";
+    case "dense":
+      return "Dense";
+    default:
+      return "Dense";
+  }
+}
+
+export function formatRankSummary(meta: {
+  dense_rank?: number | null;
+  lexical_rank?: number | null;
+  fused_rank?: number | null;
+}): string {
+  const parts: string[] = [];
+  if (meta.fused_rank != null) {
+    parts.push(`F#${meta.fused_rank}`);
+  }
+  if (meta.dense_rank != null) {
+    parts.push(`D#${meta.dense_rank}`);
+  }
+  if (meta.lexical_rank != null) {
+    parts.push(`L#${meta.lexical_rank}`);
+  }
+  return parts.join(" · ");
+}
+
+export function extractFilenameFromDisposition(
+  disposition: string | null,
+  fallback = "document",
+): string {
+  if (!disposition) {
+    return fallback;
+  }
+  const utf8Match = /filename\*=UTF-8''([^;]+)/i.exec(disposition);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      const decoded = decodeURIComponent(utf8Match[1].trim()).replace(/[\\/]/g, "_").trim();
+      if (decoded && decoded !== "." && decoded !== "..") {
+        return decoded;
+      }
+    } catch {
+      // Fall back to quoted filename or default.
+    }
+  }
+  const plainMatch = /filename="([^"]+)"/i.exec(disposition);
+  if (plainMatch && plainMatch[1]) {
+    const cleaned = plainMatch[1].replace(/[\\/]/g, "_").trim();
+    if (cleaned && cleaned !== "." && cleaned !== "..") {
+      return cleaned;
+    }
+  }
+  return fallback;
 }
 
 export interface QuestionValidationResult {

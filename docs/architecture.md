@@ -1,6 +1,6 @@
 # Nexus AI — Architecture & Security Notes
 
-This document describes the complete **Milestones 1–4** and **Milestone 5A** architecture for **Nexus AI**.
+This document describes the complete **Milestones 1–4**, **Milestone 5A**, and **Milestone 5B** architecture for **Nexus AI**.
 
 ## System Overview & Data Flow
 
@@ -20,8 +20,8 @@ FastAPI Backend (:8000)
   ├── CORS & CSRF: Explicit allowlist, X-Nexus-CSRF + Origin/Referer validation
   ├── Rate Limiter: Bounded LRU single-process sliding window (HMAC-hashed email, trusted proxies)
   ├── Auth/RBAC: Argon2id + PyJWT HS256 (iss/aud) + SHA-256 refresh/invitation digests
-  ├── Documents API: Streaming validation, SHA-256 dedupe, atomic UUID file writes (0700/0600, O_NOFOLLOW)
-  ├── RAG API: Hybrid pgvector HNSW (version-guarded iterative_scan) + GIN FTS (RRF) + bounded Ollama concurrency
+  ├── Documents API: Streaming validation, SHA-256 dedupe, atomic UUID file writes (0700/0600, O_NOFOLLOW), active-gen chunk inspection, FD-safe streaming downloads
+  ├── RAG API: Hybrid pgvector HNSW (version-guarded iterative_scan) + GIN FTS (RRF) + provenance + anti-oracle doc scoping + hybrid sufficiency gate + SSE streaming + bounded Ollama concurrency
   └── Health API: /health, /health/ready (prod-safe DB probe), /organizations/{id}/ops/health (admin-only), /health/db|ollama|metrics (dev/test only)
         │
         ├── Local Filesystem Storage (NEXUS_DOCUMENT_STORAGE_DIR/<org_uuid>/<doc_uuid>.<ext>)
@@ -75,16 +75,28 @@ Document → IngestionJob → DocumentChunk
 5. **Safe Generation-Based Reindexing (M5A):** `python -m app.ops reindex [--only-stale-model] [--organization-id UUID] [--apply]` keeps `ready` documents in `status='ready'` and searchable under `active_generation` while staging new chunks under `target_generation = max(active_generation, max_chunk_gen) + 1`. Before activation, `_validate_generation_payload()` verifies non-empty chunks, count parity, contiguous indices, and finite embedding dimensions. Activation flushes staged rows, flips `documents.active_generation` + metadata, deletes obsolete generations, and marks the job `succeeded` inside **one atomic transaction** (MVCC keeps readers on the prior generation until `COMMIT`). Any failure or stale recovery removes only `target_generation`. Orphaned non-active generations can be inspected/pruned via `python -m app.ops cleanup-generations [--apply]`.
 6. **Persisted Worker Heartbeats & Admin Ops Health (M5A):** `app.worker` persists liveness state (`starting`, `idle`, `busy`, `stopping`, `stopped`) into `worker_heartbeats` every `NEXUS_WORKER_HEARTBEAT_INTERVAL_SECONDS` (`15s`). `GET /api/v1/organizations/{id}/ops/health` (requires `org:update`, admin-only) exposes worker status (`healthy`/`degraded`/`missing`) using opaque SHA-256 `worker_ref` hashes (no hostnames/PIDs) plus strictly org-scoped document/job queue counts. Multiple concurrent workers are represented independently by `worker_id` primary key.
 
-## Hybrid RAG Retrieval, Grounding & Evaluation (Phase 4C)
+## Document Inspection & Safe Original Downloads (M5B)
+
+- **Chunk inspection (`documents.py`):** `GET .../documents/{id}/chunks` and `GET .../documents/{id}/chunks/{chunk_id}?context_window=0..3` require `Permission.KNOWLEDGE_READ`, filter strictly on `DocumentChunk.organization_id == org_id`, `DocumentChunk.document_id == doc_id`, and `DocumentChunk.generation == Document.active_generation` (returning `items=[]`/`total=0` for non-ready docs), enforce `limit <= 50`, and exclude `embedding` vectors and `storage_key` values. Staging chunks created by M5A reindexing are never exposed.
+- **Safe download (`storage.py` + `documents.py`):** `LocalDocumentStorage.open_read_handle()` validates canonical key regex, org prefix, symlink-free path containment, opens with `os.O_RDONLY | os.O_NOFOLLOW`, and verifies `stat.S_ISREG(os.fstat(fd).st_mode)` on the opened descriptor (preventing stat/open TOCTOU races). API streams 64 KiB blocks and closes the handle in `finally`, returning `application/octet-stream`, RFC 5987 sanitized `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `X-Download-Options: noopen`, and `Cache-Control: no-store`.
+
+## Hybrid RAG Retrieval, Provenance, Streaming & Evaluation (M4C + M5B)
 
 - **Embeddings:** `nomic-embed-text` (768d) using asymmetric task prefixes `search_document: ` (ingestion, NOT stored in `DocumentChunk.content`) and `search_query: ` (query time).
 - **Hybrid RRF Search (`rag.py`):**
   - Dense branch: single-column `ORDER BY embedding <=> :qvec ASC`. Checks `pg_extension.extversion` once per engine (cached via `WeakKeyDictionary`) and applies `SET LOCAL hnsw.iterative_scan = relaxed_order` **only** on pgvector `>= 0.8.0`, falling back safely to standard HNSW search on older versions (`0.29 ms` vs `11.66 ms` at 10k skewed chunks on 0.8+).
-  - Lexical branch: OR-based parameterized `to_tsquery` (stopwords stripped, max 16 tokens) over `simple` (`translate('-_/:.', '     ')` + adjacent `<->` phrases) and `english` GIN indexes (`2.03 ms` at 10k chunks).
-  - Both branches enforce `organization_id`, `Document.status = 'ready'`, **`DocumentChunk.generation == Document.active_generation`**, and `embedding_model`. Fused via Reciprocal Rank Fusion (`rrf_k = 60`).
-- **Bounded Ollama Concurrency (M5A):** app-scoped `BoundedConcurrencyLimiter` semaphores (`NEXUS_OLLAMA_MAX_CONCURRENT_EMBED_REQUESTS`, `NEXUS_OLLAMA_MAX_CONCURRENT_CHAT_REQUESTS`, acquire timeout `5s`) guard blocking `/api/embed` and `/api/chat` requests, always releasing slots in `finally` on completion, timeout, or exception, and returning `503 ollama_overloaded` with `Retry-After: 2`.
-- **Gating & Citations:** Genuine cosine similarity (`1 - distance`) gates `/ask` via `NEXUS_RAG_MIN_SIMILARITY` (`0.55` default). Context uses `NEXUS_RAG_TOP_K_DEFAULT = 3`, XML-escaped `<reference_documents>` tags, sentence/word-aware entity-safe truncation, fake `[C99]` → `(C99)` neutralization, and strict allowlist validation rejecting missing, bracketed fake, or unbracketed contextual fake (`Source C99`, `Document C2`, `Chunk C5`) citations.
-- **Measured `v1.1.0` Eval Results (`16` docs incl. hard distractors, `34` queries):**
+  - Lexical branch: OR-based parameterized `to_tsquery` (stopwords stripped, max 16 tokens) over `simple` (`translate('-_/:.', '     ')` + adjacent `<->` phrases) and `english` GIN indexes (`2.03 ms` at 10k chunks). Production and `evals/run_eval.py` strictly share the same indexed expression (`coalesce(section_title, '') || ' ' || content`, no filename drift).
+  - Both branches enforce `organization_id`, `Document.status = 'ready'`, **`DocumentChunk.generation == Document.active_generation`**, `embedding_model`, and optional `document_ids` scoping.
+  - **Anti-oracle scoping:** `_validate_and_normalize_document_scope()` accepts `1..50` unique UUIDs (`422 invalid_document_scope` otherwise) and returns one uniform `404 document_not_found` whether an ID is missing, belongs to another org, or is not `ready`.
+  - **Provenance metadata:** fused results expose `retrieval_source` (`dense` | `lexical` | `both`), `dense_rank`, `lexical_rank`, `fused_rank`, `rrf_score`, and `lexical_score`.
+- **Bounded Ollama Concurrency (M5A):** app-scoped `BoundedConcurrencyLimiter` semaphores (`NEXUS_OLLAMA_MAX_CONCURRENT_EMBED_REQUESTS`, `NEXUS_OLLAMA_MAX_CONCURRENT_CHAT_REQUESTS`, acquire timeout `5s`) guard blocking `/api/embed`, `/api/chat`, and streaming `/api/chat` requests, always releasing slots in `finally` on completion, cancellation, timeout, or exception, and returning `503 ollama_overloaded` with `Retry-After: 2`.
+- **Hybrid-Aware Sufficiency Gate & Citations (M5B):** `select_sufficient_chunks()` passes a chunk when **either** `similarity_score >= rag_min_similarity` (`0.55`) **or** all of: the query contains an exact identifier/code token (`extract_query_code_tokens`, excludes bare years like `2026`), `retrieval_source in ("lexical", "both")`, `similarity_score >= rag_hybrid_lexical_min_similarity` (`0.35`), `lexical_score >= rag_hybrid_lexical_min_score` (`0.1`), and the exact token matches in `section_title + content`. Context uses `NEXUS_RAG_TOP_K_DEFAULT = 3`, XML-escaped `<reference_documents>` tags, sentence/word-aware entity-safe truncation, fake `[C99]` → `(C99)` neutralization, and strict allowlist validation rejecting missing, bracketed fake, or unbracketed contextual fake (`Source C99`, `Document C2`, `Chunk C5`) citations. Verified citations include `chunk_index`, bounded `excerpt` (`<=240` chars), and `retrieval_source`.
+- **SSE Streaming & Cancellation (`api/v1/rag.py` + `ollama.py`):**
+  - Pre-stream auth, RBAC, rate limits, `document_ids` validation, and `prepare_grounded_ask()` (via `anyio.to_thread.run_sync`) run before `StreamingResponse` opens so HTTP errors return standard JSON envelopes.
+  - Emits `meta` (candidate `sources`, explicitly unverified) → `delta` (progressive draft from `OllamaService.stream_chat_sync`, NDJSON line-by-line, rejecting `tool_calls`) → `verifying` → `final` (`verified`, `replaced`, `citations`) → `done`. Insufficient evidence short-circuits before calling Ollama chat. Mid-stream errors emit `error` + `done(ok=false)` and never emit `final`.
+  - A daemon producer thread feeds a `queue.Queue`; the async generator polls `await request.is_disconnected()` every `15ms`, sets `cancel_event`, closes the underlying `httpx` stream, releases the `chat_limiter` slot, and joins the producer thread in `finally`.
+- **Frontend Streaming & Safe Markdown (`AskNexusPanel.tsx` + `SafeMarkdown.tsx`):** uses `streamAskKnowledge` by default with `AbortController` Stop/Cancel control, explicit unverified draft / verifying / verified / replaced / stopped / error states, inline clickable `[C1]` citation pills matched strictly against `verifiedCitationIds`, Document Detail Chunks tab jump-links, pure-React Markdown rendering (zero `dangerouslySetInnerHTML`, zero `innerHTML`, zero unsafe link rendering), and explicit semantic-entailment disclaimer.
+- **Measured `v1.1.0` Eval Results (M4C baseline, `16` docs incl. hard distractors, `34` queries):**
   - Retrieval: `R@1` `0.792 → 0.917`, `R@3`/`R@5` `0.958 → 1.000`, `MRR` `0.868 → 0.958`, `Keyword MRR` `0.64 → 0.92`, `PDF MRR` `0.79 → 1.00`, cross-tenant leaks `0`.
   - Answers (`top_k=3, min_similarity=0.55`): `qwen2.5:1.5b` achieved `fact_hit=0.762`, `expected_doc_cite=0.714`, `refusal_acc=1.000`, `p50=1887 ms`; optional `qwen2.5-coder:3b` achieved `fact_hit=0.952`, `expected_doc_cite=0.952`, `refusal_acc=1.000`, `p50=4867 ms`.
 
@@ -110,4 +122,4 @@ Document → IngestionJob → DocumentChunk
 - **JWT logout gap:** short-lived (`15m`) access tokens remain valid until expiry after logout.
 - **Static build headers:** production servers serving `frontend/dist/` must emit HTTP `X-Frame-Options: DENY` / CSP `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Strict-Transport-Security` (configured in `deploy/Caddyfile.example`, `deploy/nginx.conf.example`, and `frontend/nginx.conf`).
 - **Evaluation limits:** lexical numeric/code overlap proxy is not semantic entailment; no paid LLM-as-a-judge or neural cross-encoder reranker is used under the ₹0 constraint.
-- **Deferred beyond M5A:** chunk preview & download endpoints, hybrid-aware sufficiency gating, SSE streaming, persistent conversations & app shell, immutable audit logs, SMTP/Mailpit email verification & production invite delivery, org/member UI gaps, tags/collections/bulk upload, modal focus traps, document versioning, OCR, and PostgreSQL RLS.
+- **Deferred beyond M5B:** persistent conversations & app shell, immutable audit logs, SMTP/Mailpit email verification & production invite delivery, org/member UI gaps, tags/collections/bulk upload, modal focus traps, document versioning, OCR, and PostgreSQL RLS.

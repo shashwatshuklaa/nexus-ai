@@ -149,6 +149,8 @@ class Settings(BaseSettings):
     rag_min_similarity: float = Field(default=0.55, ge=-1.0, le=1.0)
     rag_hybrid_enabled: bool = True
     rag_rrf_k: int = Field(default=60, ge=1, le=500)
+    rag_hybrid_lexical_min_score: float = Field(default=0.1, ge=0.0, le=100.0)
+    rag_hybrid_lexical_min_similarity: float = Field(default=0.35, ge=-1.0, le=1.0)
     # Asymmetric task prefixes calibrated for `nomic-embed-text`. Changing these requires
     # running `python -m app.ops reindex --apply` for existing corpora.
     embed_prefix_document: str = "search_document: "
@@ -264,6 +266,12 @@ class Settings(BaseSettings):
         if self.rag_top_k_default > self.rag_top_k_max:
             raise ValueError(
                 "NEXUS_RAG_TOP_K_DEFAULT must be less than or equal to NEXUS_RAG_TOP_K_MAX."
+            )
+
+        if self.rag_hybrid_lexical_min_similarity > self.rag_min_similarity:
+            raise ValueError(
+                "NEXUS_RAG_HYBRID_LEXICAL_MIN_SIMILARITY must be less than or equal to "
+                "NEXUS_RAG_MIN_SIMILARITY."
             )
 
         if self.document_max_docx_uncompressed_bytes < self.document_max_upload_bytes:

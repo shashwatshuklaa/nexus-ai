@@ -306,6 +306,7 @@ def _retrieve_for_mode(
         DocumentChunk.organization_id == organization_id,
         Document.organization_id == organization_id,
         Document.status == "ready",
+        DocumentChunk.generation == Document.active_generation,
         DocumentChunk.embedding_model == settings.ollama_embed_model,
     )
     is_hybrid = mode in ("hybrid", "prefix_hybrid")
@@ -363,12 +364,9 @@ def _retrieve_for_mode(
     simple_q_str, english_q_str = _build_or_tsquery_string(question)
     lex_rows: list[Any] = []
     if simple_q_str or english_q_str:
+        # Aligned strictly with production migration 0006 (`section_title + content`; no filename).
         doc_text_expr = (
-            func.coalesce(Document.original_filename, "")
-            + literal(" ")
-            + func.coalesce(DocumentChunk.section_title, "")
-            + literal(" ")
-            + DocumentChunk.content
+            func.coalesce(DocumentChunk.section_title, "") + literal(" ") + DocumentChunk.content
         )
         translated_expr = func.translate(doc_text_expr, "-_/:.", "     ")
         tsvec_simple = func.to_tsvector("simple", translated_expr)
