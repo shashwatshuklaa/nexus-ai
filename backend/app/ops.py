@@ -6,6 +6,8 @@ Subcommands:
 - cleanup-tokens: prune a bounded batch of expired-family or old revoked refresh tokens.
 - cleanup-jobs: prune a bounded batch of old terminal ingestion jobs (keeping each document's
   latest job row intact so document detail views remain complete).
+- reindex: inspect or enqueue `reindex` ingestion jobs for ready/failed documents (dry-run
+  default) after changing embedding models or task prefixes.
 """
 
 import argparse
@@ -13,10 +15,12 @@ import contextlib
 import json
 import logging
 import time
+import uuid
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
@@ -194,6 +198,125 @@ def cleanup_terminal_ingestion_jobs(
     return int(result.rowcount or 0)
 
 
+@dataclass(frozen=True, slots=True)
+class ReindexReport:
+    """Summary returned by `enqueue_reindex_jobs`."""
+
+    dry_run: bool
+    candidates_found: int
+    jobs_enqueued: int
+    skipped_active_job: int
+    only_stale_model: bool
+    target_embedding_model: str
+
+
+def enqueue_reindex_jobs(
+    db: Session,
+    *,
+    settings: Settings,
+    organization_id: uuid.UUID | None = None,
+    document_id: uuid.UUID | None = None,
+    only_stale_model: bool = False,
+    batch_size: int = 200,
+    apply: bool = False,
+    now: datetime | None = None,
+) -> ReindexReport:
+    """Queue `reindex` jobs in strict Document -> IngestionJob lock order (dry-run default)."""
+    safe_batch = max(1, min(batch_size, 5_000))
+    current = now or datetime.now(UTC)
+
+    stmt = (
+        select(Document.id, Document.organization_id)
+        .where(Document.status.in_(("ready", "failed")))
+        .order_by(Document.created_at.asc(), Document.id.asc())
+        .limit(safe_batch)
+    )
+    if organization_id is not None:
+        stmt = stmt.where(Document.organization_id == organization_id)
+    if document_id is not None:
+        stmt = stmt.where(Document.id == document_id)
+    if only_stale_model:
+        stmt = stmt.where(
+            Document.embedding_model.is_(None)
+            | (Document.embedding_model != settings.ollama_embed_model)
+        )
+
+    candidates = db.execute(stmt).all()
+    jobs_enqueued = 0
+    skipped_active = 0
+
+    for doc_id, org_id in candidates:
+        if not apply:
+            active_id = db.scalar(
+                select(IngestionJob.id).where(
+                    IngestionJob.document_id == doc_id,
+                    IngestionJob.organization_id == org_id,
+                    IngestionJob.status.in_(("queued", "running")),
+                )
+            )
+            if active_id is not None:
+                skipped_active += 1
+            continue
+
+        # Strict global lock order: Document -> IngestionJob.
+        doc = db.scalar(
+            select(Document)
+            .where(Document.id == doc_id, Document.organization_id == org_id)
+            .with_for_update(skip_locked=True)
+        )
+        if doc is None or doc.status not in ("ready", "failed"):
+            db.rollback()
+            skipped_active += 1
+            continue
+
+        active_id = db.scalar(
+            select(IngestionJob.id).where(
+                IngestionJob.document_id == doc_id,
+                IngestionJob.organization_id == org_id,
+                IngestionJob.status.in_(("queued", "running")),
+            )
+        )
+        if active_id is not None:
+            db.rollback()
+            skipped_active += 1
+            continue
+
+        doc.status = "pending"
+        doc.error_code = None
+        doc.error_message = None
+        doc.updated_at = current
+        db.add(
+            IngestionJob(
+                organization_id=org_id,
+                document_id=doc_id,
+                job_type="reindex",
+                status="queued",
+                attempt_count=0,
+                max_attempts=settings.worker_max_attempts,
+                next_run_at=current,
+                created_at=current,
+                updated_at=current,
+            )
+        )
+        try:
+            db.commit()
+            jobs_enqueued += 1
+        except IntegrityError:
+            db.rollback()
+            skipped_active += 1
+
+    report = ReindexReport(
+        dry_run=not apply,
+        candidates_found=len(candidates),
+        jobs_enqueued=jobs_enqueued,
+        skipped_active_job=skipped_active,
+        only_stale_model=only_stale_model,
+        target_embedding_model=settings.ollama_embed_model,
+    )
+    logger.info("Reindex operation completed", extra=asdict(report))
+    return report
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Nexus AI maintenance operations CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -209,6 +332,13 @@ def _build_parser() -> argparse.ArgumentParser:
     jobs = sub.add_parser("cleanup-jobs", help="Prune old non-latest terminal ingestion jobs")
     jobs.add_argument("--retention-days", type=int, default=30)
     jobs.add_argument("--batch-size", type=int, default=500)
+
+    reidx = sub.add_parser("reindex", help="Report or enqueue reindex jobs for documents")
+    reidx.add_argument("--organization-id", type=uuid.UUID, default=None)
+    reidx.add_argument("--document-id", type=uuid.UUID, default=None)
+    reidx.add_argument("--only-stale-model", action="store_true")
+    reidx.add_argument("--batch-size", type=int, default=200)
+    reidx.add_argument("--apply", action="store_true", help="Enqueue queued reindex jobs")
     return parser
 
 
@@ -247,6 +377,17 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
                     batch_size=args.batch_size,
                 )
                 print(json.dumps({"command": "cleanup-jobs", "deleted": deleted}))
+            elif args.command == "reindex":
+                report = enqueue_reindex_jobs(
+                    db,
+                    settings=app_settings,
+                    organization_id=args.organization_id,
+                    document_id=args.document_id,
+                    only_stale_model=args.only_stale_model,
+                    batch_size=args.batch_size,
+                    apply=args.apply,
+                )
+                print(json.dumps(asdict(report)))
     finally:
         engine.dispose()
     return 0

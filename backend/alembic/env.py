@@ -16,6 +16,19 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
+# PostgreSQL-only functional GIN indexes managed directly in migration 0006_rag_hybrid_fts
+# so SQLite unit-test metadata remains dialect-portable.
+_PG_ONLY_MANAGED_INDEXES = frozenset(
+    {
+        "ix_document_chunks_fts_simple",
+        "ix_document_chunks_fts_english",
+    }
+)
+
+
+def _include_object(obj, name, type_, reflected, compare_to):
+    return not (type_ == "index" and reflected and name in _PG_ONLY_MANAGED_INDEXES)
+
 
 def _get_database_url() -> str:
     configured = config.get_main_option("sqlalchemy.url")
@@ -36,6 +49,7 @@ def run_migrations_offline() -> None:
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
+        include_object=_include_object,
     )
 
     with context.begin_transaction():
@@ -58,6 +72,7 @@ def run_migrations_online() -> None:
             connection=connection,
             target_metadata=target_metadata,
             compare_type=True,
+            include_object=_include_object,
         )
 
         with context.begin_transaction():

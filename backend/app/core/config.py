@@ -140,9 +140,16 @@ class Settings(BaseSettings):
     chunk_size_chars: int = Field(default=1000, ge=100, le=8000)
     chunk_overlap_chars: int = Field(default=150, ge=0, le=2000)
     document_max_chunks: int = Field(default=2000, ge=1, le=50_000)
-    rag_top_k_default: int = Field(default=5, ge=1, le=20)
+    rag_top_k_default: int = Field(default=3, ge=1, le=20)
     rag_top_k_max: int = Field(default=10, ge=1, le=50)
     rag_max_context_chars: int = Field(default=8000, ge=500, le=100_000)
+    rag_min_similarity: float = Field(default=0.55, ge=-1.0, le=1.0)
+    rag_hybrid_enabled: bool = True
+    rag_rrf_k: int = Field(default=60, ge=1, le=500)
+    # Asymmetric task prefixes calibrated for `nomic-embed-text`. Changing these requires
+    # running `python -m app.ops reindex --apply` for existing corpora.
+    embed_prefix_document: str = "search_document: "
+    embed_prefix_query: str = "search_query: "
 
     # Background ingestion worker settings (PostgreSQL-backed queue)
     worker_poll_interval_seconds: float = Field(default=1.5, gt=0.05, le=60.0)
@@ -181,6 +188,13 @@ class Settings(BaseSettings):
         if not cleaned:
             raise ValueError("JWT issuer and audience must be non-empty.")
         return cleaned
+
+    @field_validator("embed_prefix_document", "embed_prefix_query")
+    @classmethod
+    def bound_embed_prefix(cls, value: str) -> str:
+        if len(value) > 64:
+            raise ValueError("Embedding task prefixes must not exceed 64 characters.")
+        return value
 
     @field_validator("ollama_embed_model", "ollama_chat_model", "document_storage_dir")
     @classmethod

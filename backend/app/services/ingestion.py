@@ -22,6 +22,7 @@ from app.services.extraction import (
     extract_document_text_isolated,
 )
 from app.services.ollama import OllamaEmbeddingError, OllamaService
+from app.services.rag import format_document_text_for_embedding
 from app.services.storage import LocalDocumentStorage
 
 logger = logging.getLogger(__name__)
@@ -645,8 +646,11 @@ def process_next_job(
                 retryable=False,
             )
         _heartbeat_if_due(force=True)
+        embed_inputs = [
+            format_document_text_for_embedding(chunk.content, settings=settings) for chunk in chunks
+        ]
         embeddings = ollama_service.embed_texts_sync(
-            [chunk.content for chunk in chunks],
+            embed_inputs,
             model=settings.ollama_embed_model,
             expected_dimension=settings.ollama_embed_dimension,
             batch_size=_EMBED_BATCH_SIZE,
