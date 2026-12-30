@@ -1,0 +1,209 @@
+# Nexus AI — Single-Host Production Docker Compose Stack
+#
+# Keeps the local dev `docker-compose.yml` completely unchanged.
+# Requires strong values in a separate env file (e.g., `.env.prod`, never committed):
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+#
+# Local Ollama is NOT bundled inside application images; point NEXUS_OLLAMA_BASE_URL
+# at your host or LAN Ollama daemon (default uses host.docker.internal on Linux Docker).
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB}
+    volumes:
+      - nexus_prod_postgres_data:/var/lib/postgresql/data
+    networks:
+      - nexus_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+
+  migrate:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    environment: &backend_common_env
+      NEXUS_ENVIRONMENT: production
+      NEXUS_DEBUG: "false"
+      NEXUS_LOG_LEVEL: ${NEXUS_LOG_LEVEL:-INFO}
+      NEXUS_LOG_FORMAT: json
+      NEXUS_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:?Set POSTGRES_USER}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:?Set POSTGRES_DB}
+      NEXUS_JWT_SECRET_KEY: ${NEXUS_JWT_SECRET_KEY:?Set NEXUS_JWT_SECRET_KEY (>=32 chars)}
+      NEXUS_CORS_ORIGINS: ${NEXUS_CORS_ORIGINS:?Set NEXUS_CORS_ORIGINS (JSON list of https:// origins)}
+      NEXUS_TRUSTED_PROXIES: ${NEXUS_TRUSTED_PROXIES:-[]}
+      NEXUS_COOKIE_SECURE: "true"
+      NEXUS_COOKIE_SAMESITE: ${NEXUS_COOKIE_SAMESITE:-lax}
+      NEXUS_ENABLE_HSTS: "true"
+      NEXUS_AUTH_RATE_LIMIT_ENABLED: "true"
+      NEXUS_OLLAMA_BASE_URL: ${NEXUS_OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      NEXUS_OLLAMA_EMBED_MODEL: ${NEXUS_OLLAMA_EMBED_MODEL:-nomic-embed-text}
+      NEXUS_OLLAMA_CHAT_MODEL: ${NEXUS_OLLAMA_CHAT_MODEL:-qwen2.5:1.5b}
+      NEXUS_OLLAMA_EMBED_DIMENSION: ${NEXUS_OLLAMA_EMBED_DIMENSION:-768}
+      NEXUS_OLLAMA_RAG_TIMEOUT_SECONDS: ${NEXUS_OLLAMA_RAG_TIMEOUT_SECONDS:-60.0}
+      NEXUS_OLLAMA_MAX_CONCURRENT_EMBED_REQUESTS: ${NEXUS_OLLAMA_MAX_CONCURRENT_EMBED_REQUESTS:-2}
+      NEXUS_OLLAMA_MAX_CONCURRENT_CHAT_REQUESTS: ${NEXUS_OLLAMA_MAX_CONCURRENT_CHAT_REQUESTS:-2}
+      NEXUS_OLLAMA_CONCURRENCY_ACQUIRE_TIMEOUT_SECONDS: ${NEXUS_OLLAMA_CONCURRENCY_ACQUIRE_TIMEOUT_SECONDS:-5.0}
+      NEXUS_DOCUMENT_STORAGE_DIR: /data/uploads
+      NEXUS_WORKER_LEASE_SECONDS: ${NEXUS_WORKER_LEASE_SECONDS:-300}
+      NEXUS_WORKER_MAX_ATTEMPTS: ${NEXUS_WORKER_MAX_ATTEMPTS:-3}
+      NEXUS_WORKER_HEARTBEAT_INTERVAL_SECONDS: ${NEXUS_WORKER_HEARTBEAT_INTERVAL_SECONDS:-15.0}
+      NEXUS_WORKER_STALE_AFTER_SECONDS: ${NEXUS_WORKER_STALE_AFTER_SECONDS:-90}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - nexus_internal
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment: *backend_common_env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - nexus_prod_uploads_data:/data/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - nexus_internal
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health/ready', timeout=3).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    environment: *backend_common_env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - nexus_prod_uploads_data:/data/uploads
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - nexus_internal
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 60s
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys; from app.core.config import get_settings; from app.db.session import create_db_engine, create_session_factory; from app.services.worker_health import summarize_workers; s=get_settings(); e=create_db_engine(s); sf=create_session_factory(e); db=sf(); h=summarize_workers(db, stale_after_seconds=s.worker_stale_after_seconds); db.close(); e.dispose(); sys.exit(0 if h.healthy_workers >= 1 else 1)",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+    restart: unless-stopped
+    networks:
+      - nexus_internal
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+      - /var/cache/nginx:size=16m,noexec,nosuid,nodev
+      - /var/run:size=4m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  proxy:
+    image: caddy:2.9-alpine
+    restart: unless-stopped
+    environment:
+      NEXUS_DOMAIN: ${NEXUS_DOMAIN:?Set NEXUS_DOMAIN (e.g. nexus.example.com)}
+    ports:
+      - "${NEXUS_HTTP_PORT:-80}:80"
+      - "${NEXUS_HTTPS_PORT:-443}:443"
+    volumes:
+      - ${NEXUS_CADDYFILE:-./deploy/Caddyfile.example}:/etc/caddy/Caddyfile:ro
+      - nexus_prod_caddy_data:/data
+      - nexus_prod_caddy_config:/config
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+    networks:
+      - nexus_internal
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  nexus_internal:
+    driver: bridge
+
+volumes:
+  nexus_prod_postgres_data:
+    name: nexus_prod_postgres_data
+  nexus_prod_uploads_data:
+    name: nexus_prod_uploads_data
+  nexus_prod_caddy_data:
+    name: nexus_prod_caddy_data
+  nexus_prod_caddy_config:
+    name: nexus_prod_caddy_config

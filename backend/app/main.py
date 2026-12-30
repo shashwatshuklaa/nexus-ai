@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_v1_router
+from app.core.concurrency import BoundedConcurrencyLimiter
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
 from app.core.logging import configure_logging, reset_log_context, set_log_context
@@ -98,6 +99,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.auth_rate_limiter = rate_limiter
     app.state.metrics = AppMetrics()
     app.state.document_storage = LocalDocumentStorage(app_settings.document_storage_dir)
+    app.state.ollama_embed_limiter = BoundedConcurrencyLimiter(
+        max_concurrent=app_settings.ollama_max_concurrent_embed_requests,
+        acquire_timeout_seconds=app_settings.ollama_concurrency_acquire_timeout_seconds,
+    )
+    app.state.ollama_chat_limiter = BoundedConcurrencyLimiter(
+        max_concurrent=app_settings.ollama_max_concurrent_chat_requests,
+        acquire_timeout_seconds=app_settings.ollama_concurrency_acquire_timeout_seconds,
+    )
 
     app.add_middleware(
         CORSMiddleware,

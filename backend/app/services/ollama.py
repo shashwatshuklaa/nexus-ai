@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 from fastapi import status
 
+from app.core.concurrency import BoundedConcurrencyLimiter, ConcurrencyLimitExceeded
 from app.core.errors import AppError
 from app.schemas.health import OllamaModelInfo, OllamaStatusResponse
 
@@ -25,8 +26,9 @@ class OllamaEmbeddingError(AppError):
         code: str,
         status_code: int = status.HTTP_503_SERVICE_UNAVAILABLE,
         retryable: bool = False,
+        details: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(message, code=code, status_code=status_code)
+        super().__init__(message, code=code, status_code=status_code, details=details)
         self.retryable = retryable
 
 
@@ -39,8 +41,9 @@ class OllamaChatError(AppError):
         *,
         code: str,
         status_code: int = status.HTTP_503_SERVICE_UNAVAILABLE,
+        details: dict[str, Any] | None = None,
     ) -> None:
-        super().__init__(message, code=code, status_code=status_code)
+        super().__init__(message, code=code, status_code=status_code, details=details)
 
 
 def _parse_models(payload: Any) -> list[OllamaModelInfo]:
@@ -186,11 +189,15 @@ class OllamaService:
         timeout_seconds: float = 3.0,
         transport: httpx.AsyncBaseTransport | None = None,
         sync_transport: httpx.BaseTransport | None = None,
+        embed_limiter: BoundedConcurrencyLimiter | None = None,
+        chat_limiter: BoundedConcurrencyLimiter | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout_seconds = timeout_seconds
         self._transport = transport
         self._sync_transport = sync_transport
+        self._embed_limiter = embed_limiter
+        self._chat_limiter = chat_limiter
 
     async def check_status(self) -> OllamaStatusResponse:
         """Query Ollama `/api/tags` without exposing internal URLs or raw exceptions."""
@@ -301,10 +308,30 @@ class OllamaService:
                 batch = list(texts[start : start + safe_batch_size])
                 started = time.perf_counter()
                 try:
-                    response = client.post(url, json={"model": model, "input": batch})
+                    if self._embed_limiter is not None:
+                        with self._embed_limiter.slot():
+                            response = client.post(url, json={"model": model, "input": batch})
+                    else:
+                        response = client.post(url, json={"model": model, "input": batch})
                     latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
                     response.raise_for_status()
                     payload = response.json()
+                except ConcurrencyLimitExceeded as exc:
+                    logger.warning(
+                        "Ollama embedding concurrency limit reached",
+                        extra={
+                            "operation": "embed",
+                            "model": model,
+                            "error_code": "ollama_overloaded",
+                        },
+                    )
+                    raise OllamaEmbeddingError(
+                        "Embedding runtime is busy. Please retry shortly.",
+                        code="ollama_overloaded",
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        retryable=True,
+                        details={"retry_after_seconds": 2},
+                    ) from exc
                 except httpx.TimeoutException as exc:
                     latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
                     logger.warning(
@@ -429,10 +456,29 @@ class OllamaService:
                 timeout=effective_timeout,
                 transport=self._sync_transport,
             ) as client:
-                response = client.post(url, json=request_body)
+                if self._chat_limiter is not None:
+                    with self._chat_limiter.slot():
+                        response = client.post(url, json=request_body)
+                else:
+                    response = client.post(url, json=request_body)
                 latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
                 response.raise_for_status()
                 payload = response.json()
+        except ConcurrencyLimitExceeded as exc:
+            logger.warning(
+                "Ollama chat concurrency limit reached",
+                extra={
+                    "operation": "chat",
+                    "model": model,
+                    "error_code": "ollama_overloaded",
+                },
+            )
+            raise OllamaChatError(
+                "AI runtime is busy handling other requests. Please retry shortly.",
+                code="ollama_overloaded",
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                details={"retry_after_seconds": 2},
+            ) from exc
         except httpx.TimeoutException as exc:
             latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
             logger.warning(

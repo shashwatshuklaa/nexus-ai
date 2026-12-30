@@ -287,6 +287,10 @@ class Document(Base):
             "chunk_count >= 0",
             name="non_negative_document_chunk_count",
         ),
+        CheckConstraint(
+            "active_generation >= 1",
+            name="positive_document_active_generation",
+        ),
         Index("ix_documents_org_status_created", "organization_id", "status", "created_at"),
     )
 
@@ -309,6 +313,9 @@ class Document(Base):
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    active_generation: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
     chunk_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     embedding_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -341,14 +348,19 @@ class DocumentChunk(Base):
     __table_args__ = (
         UniqueConstraint(
             "document_id",
+            "generation",
             "chunk_index",
-            name="uq_document_chunks_document_chunk_index",
+            name="uq_document_chunks_doc_gen_chunk_index",
         ),
         ForeignKeyConstraint(
             ["document_id", "organization_id"],
             ["documents.id", "documents.organization_id"],
             name="fk_document_chunks_doc_org_documents",
             ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "generation >= 1",
+            name="positive_chunk_generation",
         ),
         CheckConstraint(
             "chunk_index >= 0",
@@ -363,6 +375,12 @@ class DocumentChunk(Base):
             name="positive_chunk_page_number",
         ),
         Index("ix_document_chunks_org_document", "organization_id", "document_id"),
+        Index(
+            "ix_document_chunks_org_doc_generation",
+            "organization_id",
+            "document_id",
+            "generation",
+        ),
         Index(
             "ix_document_chunks_embedding_hnsw",
             "embedding",
@@ -379,6 +397,7 @@ class DocumentChunk(Base):
         nullable=False,
     )
     document_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    generation: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     char_count: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -420,6 +439,10 @@ class IngestionJob(Base):
             "max_attempts >= 1",
             name="positive_job_max_attempts",
         ),
+        CheckConstraint(
+            "target_generation IS NULL OR target_generation >= 1",
+            name="positive_job_target_generation",
+        ),
         Index("ix_ingestion_jobs_status_next_run", "status", "next_run_at"),
         Index("ix_ingestion_jobs_org_document", "organization_id", "document_id"),
         Index(
@@ -439,6 +462,7 @@ class IngestionJob(Base):
     )
     document_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     job_type: Mapped[str] = mapped_column(String(32), nullable=False, default="ingest")
+    target_generation: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued")
     attempt_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
@@ -461,3 +485,44 @@ class IngestionJob(Base):
     )
 
     document: Mapped["Document"] = relationship(back_populates="ingestion_jobs")
+
+
+class WorkerHeartbeat(Base):
+    """Persisted operational liveness record for standalone background workers.
+
+    Contains only aggregate worker counters and timestamps — never document contents,
+    filenames, emails, credentials, tokens, or tenant PII.
+    """
+
+    __tablename__ = "worker_heartbeats"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('starting', 'idle', 'busy', 'stopping', 'stopped')",
+            name="valid_worker_heartbeat_status",
+        ),
+        CheckConstraint(
+            "jobs_processed >= 0 AND jobs_succeeded >= 0 AND jobs_failed >= 0 "
+            "AND jobs_retrying >= 0",
+            name="non_negative_worker_heartbeat_counters",
+        ),
+        Index("ix_worker_heartbeats_status_last_seen", "status", "last_heartbeat_at"),
+    )
+
+    worker_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="starting")
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow
+    )
+    last_heartbeat_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, index=True
+    )
+    current_job_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    jobs_processed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    jobs_succeeded: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    jobs_failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    jobs_retrying: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_job_outcome: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    version: Mapped[str] = mapped_column(String(64), nullable=False, default="0.2.0")
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow
+    )

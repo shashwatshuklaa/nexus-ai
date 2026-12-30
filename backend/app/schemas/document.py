@@ -18,6 +18,7 @@ class IngestionJobSummaryResponse(BaseModel):
     id: uuid.UUID
     document_id: uuid.UUID
     job_type: IngestionJobType
+    target_generation: int | None = None
     status: IngestionJobStatus
     attempt_count: int
     max_attempts: int
@@ -42,6 +43,7 @@ class DocumentSummaryResponse(BaseModel):
     size_bytes: int
     content_hash: str
     status: DocumentStatus
+    active_generation: int = 1
     chunk_count: int
     embedding_model: str | None = None
     error_code: str | None = None

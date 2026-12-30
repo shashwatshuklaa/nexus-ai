@@ -2,26 +2,37 @@
 
 import platform
 import time
+import uuid
 from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-from app.api.deps import check_auth_rate_limit, get_app_settings
+from app.api.deps import (
+    check_auth_rate_limit,
+    check_user_rate_limit,
+    get_app_settings,
+    require_org_permission,
+)
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.metrics import AppMetrics
-from app.db.session import check_database_health
-from app.models.entities import Document, IngestionJob
+from app.core.permissions import Permission
+from app.db.session import check_database_health, get_db
+from app.models.entities import Document, IngestionJob, OrganizationMembership
 from app.schemas.health import (
+    AdminOpsHealthResponse,
     DatabaseStatusResponse,
     HealthResponse,
     OllamaStatusResponse,
     OperationalMetricsResponse,
     ReadinessResponse,
+    WorkerHealthSummary,
 )
 from app.services.ollama import OllamaService
+from app.services.worker_health import get_admin_ops_health, summarize_workers
 
 router = APIRouter(tags=["health"])
 
@@ -110,6 +121,7 @@ def operational_metrics(
     snap = metrics.snapshot()
 
     queue_counts: dict[str, int] | None = None
+    worker_summary: WorkerHealthSummary | None = None
     session_factory = getattr(request.app.state, "session_factory", None)
     if session_factory is not None:
         now = datetime.now(UTC)
@@ -143,14 +155,41 @@ def operational_metrics(
                     "stale_running_jobs": stale_running,
                     "ready_documents": ready_docs,
                 }
+                worker_summary = summarize_workers(
+                    db,
+                    stale_after_seconds=settings.worker_stale_after_seconds,
+                    now=now,
+                )
         except SQLAlchemyError:
             queue_counts = None
+            worker_summary = None
 
     return OperationalMetricsResponse(
         uptime_seconds=uptime_seconds,
         counters=snap["counters"],
         latencies_ms=snap["latencies_ms"],
         ingestion_queue=queue_counts,
+        workers=worker_summary,
+    )
+
+
+@router.get(
+    "/organizations/{organization_id}/ops/health",
+    response_model=AdminOpsHealthResponse,
+    summary="Admin-only worker liveness and organization-scoped ingestion queue health",
+    dependencies=[Depends(check_user_rate_limit("health_ops"))],
+)
+def organization_ops_health(
+    organization_id: uuid.UUID,
+    _membership: OrganizationMembership = Depends(require_org_permission(Permission.ORG_UPDATE)),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> AdminOpsHealthResponse:
+    """Return sanitized worker heartbeats and strictly org-scoped queue counts (admin only)."""
+    return get_admin_ops_health(
+        db,
+        organization_id=organization_id,
+        stale_after_seconds=settings.worker_stale_after_seconds,
     )
 
 

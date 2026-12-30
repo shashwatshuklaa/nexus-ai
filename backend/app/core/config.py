@@ -126,6 +126,9 @@ class Settings(BaseSettings):
     ollama_chat_model: str = "qwen2.5:1.5b"
     ollama_embed_dimension: int = Field(default=768, ge=1, le=4096)
     ollama_rag_timeout_seconds: float = Field(default=60.0, gt=0.0, le=300.0)
+    ollama_max_concurrent_embed_requests: int = Field(default=2, ge=1, le=32)
+    ollama_max_concurrent_chat_requests: int = Field(default=2, ge=1, le=32)
+    ollama_concurrency_acquire_timeout_seconds: float = Field(default=5.0, gt=0.0, le=60.0)
 
     # Document storage & ingestion limits
     document_storage_dir: str = "../data/uploads"
@@ -153,8 +156,17 @@ class Settings(BaseSettings):
 
     # Background ingestion worker settings (PostgreSQL-backed queue)
     worker_poll_interval_seconds: float = Field(default=1.5, gt=0.05, le=60.0)
-    worker_lease_seconds: int = Field(default=300, ge=10, le=3600)
+    worker_lease_seconds: int = Field(default=300, ge=30, le=3600)
     worker_max_attempts: int = Field(default=3, ge=1, le=10)
+    worker_heartbeat_interval_seconds: float = Field(default=15.0, ge=1.0, le=300.0)
+    worker_stale_after_seconds: int = Field(default=90, ge=5, le=3600)
+
+    # Optional local backup encryption & safe retention defaults (no paid service / scheduler)
+    backup_encryption: Literal["none", "gpg", "age"] = "none"
+    backup_gpg_recipient: str | None = None
+    backup_age_recipient: str | None = None
+    backup_retention_keep_last: int = Field(default=5, ge=1, le=1000)
+    backup_retention_max_age_days: int | None = Field(default=None, ge=1, le=3650)
 
     @field_validator("ollama_base_url")
     @classmethod
@@ -167,9 +179,9 @@ class Settings(BaseSettings):
         normalized = "/" + value.strip("/")
         return "" if normalized == "/" else normalized
 
-    @field_validator("cookie_domain")
+    @field_validator("cookie_domain", "backup_gpg_recipient", "backup_age_recipient")
     @classmethod
-    def empty_domain_to_none(cls, value: str | None) -> str | None:
+    def empty_optional_string_to_none(cls, value: str | None) -> str | None:
         if value is None or not value.strip():
             return None
         return value.strip()
@@ -258,6 +270,12 @@ class Settings(BaseSettings):
             raise ValueError(
                 "NEXUS_DOCUMENT_MAX_DOCX_UNCOMPRESSED_BYTES must be greater than or equal to "
                 "NEXUS_DOCUMENT_MAX_UPLOAD_BYTES."
+            )
+
+        if self.worker_stale_after_seconds < self.worker_heartbeat_interval_seconds * 2:
+            raise ValueError(
+                "NEXUS_WORKER_STALE_AFTER_SECONDS must be at least twice "
+                "NEXUS_WORKER_HEARTBEAT_INTERVAL_SECONDS."
             )
 
         if self.environment in ("production", "staging"):

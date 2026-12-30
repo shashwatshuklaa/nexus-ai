@@ -91,7 +91,9 @@ def register_exception_handlers(app: FastAPI) -> None:
             },
         )
         headers: dict[str, str] | None = None
-        if exc.code == "rate_limit_exceeded" and isinstance(exc.details, dict):
+        if exc.code in ("rate_limit_exceeded", "ollama_overloaded") and isinstance(
+            exc.details, dict
+        ):
             retry_after = exc.details.get("retry_after_seconds")
             if retry_after is not None:
                 headers = {"Retry-After": str(retry_after)}

@@ -1,4 +1,14 @@
+import fs from "node:fs";
 import { defineConfig } from "@playwright/test";
+
+const systemChrome = "/usr/bin/google-chrome";
+const configuredChrome = process.env.PLAYWRIGHT_CHROME_PATH;
+const executablePath =
+  configuredChrome && configuredChrome.trim().length > 0
+    ? configuredChrome.trim()
+    : fs.existsSync(systemChrome)
+      ? systemChrome
+      : undefined;
 
 export default defineConfig({
   testDir: "./e2e",
@@ -11,10 +21,10 @@ export default defineConfig({
   },
   reporter: [["list"]],
   use: {
-    baseURL: process.env.E2E_BASE_URL ?? "http://127.0.0.1:5173",
+    baseURL: process.env.E2E_BASE_URL ?? "http://127.0.0.1:4173",
     headless: true,
     launchOptions: {
-      executablePath: process.env.PLAYWRIGHT_CHROME_PATH ?? "/usr/bin/google-chrome",
+      ...(executablePath ? { executablePath } : {}),
       args: ["--no-sandbox", "--disable-dev-shm-usage"],
     },
     trace: "retain-on-failure",

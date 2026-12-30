@@ -9,6 +9,8 @@ import re
 import signal
 import stat
 import tempfile
+import threading
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -499,6 +501,7 @@ def extract_document_text_isolated(
     max_cpu_seconds: int = 60,
     max_memory_bytes: int = DEFAULT_EXTRACTION_MAX_MEMORY_BYTES,
     max_pdf_stream_bytes: int = DEFAULT_PDF_MAX_STREAM_BYTES,
+    cancel_event: threading.Event | None = None,
 ) -> ExtractedDocument:
     """Run extraction in a spawn subprocess with wall-clock, CPU, memory, and stream limits."""
     safe_timeout = max(0.5, timeout_seconds)
@@ -529,7 +532,23 @@ def extract_document_text_isolated(
     )
     try:
         proc.start()
-        proc.join(timeout=safe_timeout)
+        deadline = time.monotonic() + safe_timeout
+        while proc.is_alive():
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                proc.join(timeout=2.0)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=2.0)
+                raise DocumentExtractionError(
+                    "Document text extraction aborted because the worker lease was lost.",
+                    code="worker_lease_lost",
+                    retryable=False,
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            proc.join(timeout=min(0.25, remaining))
         if proc.is_alive():
             proc.terminate()
             proc.join(timeout=2.0)

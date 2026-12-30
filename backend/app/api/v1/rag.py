@@ -18,11 +18,16 @@ from app.services.rag import ask_knowledge_base, search_knowledge_base
 router = APIRouter(prefix="/organizations/{organization_id}/rag", tags=["rag"])
 
 
-def get_rag_ollama_service(settings: Settings = Depends(get_app_settings)) -> OllamaService:
-    """Construct the local Ollama client for embeddings and grounded chat generation."""
+def get_rag_ollama_service(
+    request: Request,
+    settings: Settings = Depends(get_app_settings),
+) -> OllamaService:
+    """Construct the local Ollama client bounded by app-scoped concurrency limiters."""
     return OllamaService(
         base_url=settings.ollama_base_url,
         timeout_seconds=settings.ollama_rag_timeout_seconds,
+        embed_limiter=getattr(request.app.state, "ollama_embed_limiter", None),
+        chat_limiter=getattr(request.app.state, "ollama_chat_limiter", None),
     )
 
 
@@ -33,7 +38,7 @@ def get_app_metrics(request: Request) -> AppMetrics | None:
 @router.post(
     "/search",
     response_model=RagSearchResponse,
-    summary="Search organization ready documents via pgvector cosine similarity",
+    summary="Search organization ready documents via hybrid pgvector + FTS (RRF)",
     dependencies=[Depends(check_user_rate_limit("rag_search"))],
 )
 def rag_search(

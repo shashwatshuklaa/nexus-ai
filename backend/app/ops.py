@@ -6,8 +6,10 @@ Subcommands:
 - cleanup-tokens: prune a bounded batch of expired-family or old revoked refresh tokens.
 - cleanup-jobs: prune a bounded batch of old terminal ingestion jobs (keeping each document's
   latest job row intact so document detail views remain complete).
-- reindex: inspect or enqueue `reindex` ingestion jobs for ready/failed documents (dry-run
-  default) after changing embedding models or task prefixes.
+- reindex: inspect or enqueue safe generation-based `reindex` jobs for ready/failed documents
+  (dry-run default) without removing ready documents from search during reindexing.
+- cleanup-generations: report (and optionally delete with --apply) orphaned non-active chunk
+  generations that are not targeted by any active queued/running job.
 """
 
 import argparse
@@ -19,14 +21,14 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import and_, delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.db.session import create_db_engine, create_session_factory
-from app.models.entities import Document, IngestionJob, Organization
+from app.models.entities import Document, DocumentChunk, IngestionJob, Organization
 from app.services.auth import cleanup_expired_refresh_tokens
 from app.services.storage import LocalDocumentStorage
 
@@ -281,15 +283,31 @@ def enqueue_reindex_jobs(
             skipped_active += 1
             continue
 
-        doc.status = "pending"
-        doc.error_code = None
-        doc.error_message = None
-        doc.updated_at = current
+        # Preserve live `ready` documents in search while the new generation is built!
+        if doc.status == "ready":
+            max_chunk_gen = int(
+                db.scalar(
+                    select(func.max(DocumentChunk.generation)).where(
+                        DocumentChunk.organization_id == org_id,
+                        DocumentChunk.document_id == doc_id,
+                    )
+                )
+                or 0
+            )
+            target_gen = max(doc.active_generation, max_chunk_gen) + 1
+        else:
+            target_gen = doc.active_generation
+            doc.status = "pending"
+            doc.error_code = None
+            doc.error_message = None
+            doc.updated_at = current
+
         db.add(
             IngestionJob(
                 organization_id=org_id,
                 document_id=doc_id,
                 job_type="reindex",
+                target_generation=target_gen,
                 status="queued",
                 attempt_count=0,
                 max_attempts=settings.worker_max_attempts,
@@ -317,6 +335,114 @@ def enqueue_reindex_jobs(
     return report
 
 
+@dataclass(frozen=True, slots=True)
+class GenerationCleanupReport:
+    """Summary returned by `cleanup_obsolete_chunk_generations`."""
+
+    dry_run: bool
+    obsolete_chunks_found: int
+    obsolete_chunks_deleted: int
+    skipped_active_target_chunks: int
+
+
+def cleanup_obsolete_chunk_generations(
+    db: Session,
+    *,
+    batch_size: int = 500,
+    apply: bool = False,
+) -> GenerationCleanupReport:
+    """Prune orphaned non-active chunk generations not referenced by active jobs."""
+    safe_batch = max(1, min(batch_size, 5_000))
+    rows = db.execute(
+        select(
+            DocumentChunk.organization_id,
+            DocumentChunk.document_id,
+            DocumentChunk.generation,
+            func.count(DocumentChunk.id).label("cnt"),
+        )
+        .join(
+            Document,
+            and_(
+                DocumentChunk.document_id == Document.id,
+                DocumentChunk.organization_id == Document.organization_id,
+            ),
+        )
+        .where(DocumentChunk.generation != Document.active_generation)
+        .group_by(
+            DocumentChunk.organization_id,
+            DocumentChunk.document_id,
+            DocumentChunk.generation,
+        )
+        .order_by(DocumentChunk.document_id.asc(), DocumentChunk.generation.asc())
+        .limit(safe_batch)
+    ).all()
+
+    obsolete_found = 0
+    obsolete_deleted = 0
+    skipped_active = 0
+
+    for org_id, doc_id, gen, cnt in rows:
+        count_int = int(cnt)
+        active_targeting = db.scalar(
+            select(IngestionJob.id).where(
+                IngestionJob.organization_id == org_id,
+                IngestionJob.document_id == doc_id,
+                IngestionJob.target_generation == gen,
+                IngestionJob.status.in_(("queued", "running")),
+            )
+        )
+        if active_targeting is not None:
+            skipped_active += count_int
+            continue
+
+        if not apply:
+            obsolete_found += count_int
+            continue
+
+        # Strict global lock order: Document -> IngestionJob -> DocumentChunk.
+        doc = db.scalar(
+            select(Document)
+            .where(Document.id == doc_id, Document.organization_id == org_id)
+            .with_for_update(skip_locked=True)
+        )
+        if doc is None or gen == doc.active_generation:
+            db.rollback()
+            continue
+
+        active_targeting_locked = db.scalar(
+            select(IngestionJob.id).where(
+                IngestionJob.organization_id == org_id,
+                IngestionJob.document_id == doc_id,
+                IngestionJob.target_generation == gen,
+                IngestionJob.status.in_(("queued", "running")),
+            )
+        )
+        if active_targeting_locked is not None:
+            db.rollback()
+            skipped_active += count_int
+            continue
+
+        res = db.execute(
+            delete(DocumentChunk).where(
+                DocumentChunk.organization_id == org_id,
+                DocumentChunk.document_id == doc_id,
+                DocumentChunk.generation == gen,
+            )
+        )
+        db.commit()
+        obsolete_found += int(res.rowcount or 0)
+        obsolete_deleted += int(res.rowcount or 0)
+
+    report = GenerationCleanupReport(
+        dry_run=not apply,
+        obsolete_chunks_found=obsolete_found,
+        obsolete_chunks_deleted=obsolete_deleted,
+        skipped_active_target_chunks=skipped_active,
+    )
+    logger.info("Chunk generation cleanup completed", extra=asdict(report))
+    return report
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Nexus AI maintenance operations CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -339,6 +465,13 @@ def _build_parser() -> argparse.ArgumentParser:
     reidx.add_argument("--only-stale-model", action="store_true")
     reidx.add_argument("--batch-size", type=int, default=200)
     reidx.add_argument("--apply", action="store_true", help="Enqueue queued reindex jobs")
+
+    gen = sub.add_parser(
+        "cleanup-generations",
+        help="Report or delete orphaned non-active document chunk generations",
+    )
+    gen.add_argument("--batch-size", type=int, default=500)
+    gen.add_argument("--apply", action="store_true", help="Delete orphaned non-active chunks")
     return parser
 
 
@@ -384,6 +517,13 @@ def main(argv: list[str] | None = None, *, settings: Settings | None = None) -> 
                     organization_id=args.organization_id,
                     document_id=args.document_id,
                     only_stale_model=args.only_stale_model,
+                    batch_size=args.batch_size,
+                    apply=args.apply,
+                )
+                print(json.dumps(asdict(report)))
+            elif args.command == "cleanup-generations":
+                report = cleanup_obsolete_chunk_generations(
+                    db,
                     batch_size=args.batch_size,
                     apply=args.apply,
                 )

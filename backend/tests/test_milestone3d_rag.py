@@ -844,7 +844,10 @@ def test_postgres_pgvector_retrieval_isolation_ready_filter_and_explain(tmp_path
                     compile_kwargs={"literal_binds": True},
                 )
                 plan_text = "\n".join(db.execute(text(f"EXPLAIN {compiled}")).scalars().all())
-                assert "ix_document_chunks_org_document" in plan_text, plan_text
+                assert (
+                    "ix_document_chunks_org_document" in plan_text
+                    or "ix_document_chunks_org_doc_generation" in plan_text
+                ), plan_text
                 assert "ix_documents_org_status_created" in plan_text, plan_text
 
                 hnsw_def = db.execute(

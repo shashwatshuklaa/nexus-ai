@@ -21,6 +21,8 @@ htmlcov/
 node_modules/
 dist/
 dist-ssr/
+test-results/
+playwright-report/
 *.tsbuildinfo
 npm-debug.log*
 

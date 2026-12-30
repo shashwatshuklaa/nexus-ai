@@ -7,6 +7,7 @@ import socket
 import threading
 import time
 import uuid
+from datetime import UTC, datetime
 from types import FrameType
 
 from app.core.config import Settings, get_settings
@@ -15,6 +16,7 @@ from app.db.session import create_db_engine, create_session_factory
 from app.services.ingestion import process_next_job
 from app.services.ollama import OllamaService
 from app.services.storage import LocalDocumentStorage
+from app.services.worker_health import try_record_worker_heartbeat
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +49,16 @@ def run_worker(
     shutdown = stop_event or threading.Event()
     recovery_interval = min(30.0, max(5.0, app_settings.worker_lease_seconds / 4.0))
     heartbeat_log_interval = 60.0
+    db_heartbeat_interval = app_settings.worker_heartbeat_interval_seconds
+    job_lease_heartbeat_interval = min(
+        db_heartbeat_interval,
+        max(5.0, app_settings.worker_lease_seconds / 3.0),
+    )
     started_at = time.monotonic()
+    started_wall = datetime.now(UTC)
     last_recovery_at: float | None = None
     last_heartbeat_log_at = started_at
+    last_db_heartbeat_at = 0.0
     stats: dict[str, int | str | None] = {
         "jobs_processed": 0,
         "jobs_succeeded": 0,
@@ -57,6 +66,28 @@ def run_worker(
         "jobs_retrying": 0,
         "last_job_outcome": None,
     }
+
+    def _emit_db_heartbeat(status: str, current_job_id: uuid.UUID | None = None) -> None:
+        nonlocal last_db_heartbeat_at
+        try_record_worker_heartbeat(
+            session_factory,
+            worker_id=worker_id,
+            status=status,
+            started_at=started_wall,
+            version=app_settings.app_version,
+            jobs_processed=int(stats["jobs_processed"] or 0),
+            jobs_succeeded=int(stats["jobs_succeeded"] or 0),
+            jobs_failed=int(stats["jobs_failed"] or 0),
+            jobs_retrying=int(stats["jobs_retrying"] or 0),
+            last_job_outcome=(
+                str(stats["last_job_outcome"]) if stats["last_job_outcome"] is not None else None
+            ),
+            current_job_id=current_job_id,
+        )
+        last_db_heartbeat_at = time.monotonic()
+
+    def _on_job_heartbeat(job_id: uuid.UUID | None) -> None:
+        _emit_db_heartbeat("busy", current_job_id=job_id)
 
     def _handle_signal(signum: int, _frame: FrameType | None) -> None:
         logger.info(
@@ -76,10 +107,12 @@ def run_worker(
             "poll_interval_seconds": app_settings.worker_poll_interval_seconds,
             "recovery_interval_seconds": recovery_interval,
             "lease_seconds": app_settings.worker_lease_seconds,
+            "heartbeat_interval_seconds": db_heartbeat_interval,
             "max_attempts": app_settings.worker_max_attempts,
             "embed_model": app_settings.ollama_embed_model,
         },
     )
+    _emit_db_heartbeat("starting")
 
     try:
         while not shutdown.is_set():
@@ -95,6 +128,8 @@ def run_worker(
                     settings=app_settings,
                     worker_id=worker_id,
                     run_stale_recovery=should_recover,
+                    heartbeat_interval_seconds=job_lease_heartbeat_interval,
+                    on_heartbeat=_on_job_heartbeat,
                 )
                 if should_recover:
                     last_recovery_at = time.monotonic()
@@ -107,6 +142,7 @@ def run_worker(
                         stats["jobs_failed"] = int(stats["jobs_failed"] or 0) + 1
                     elif outcome == "retrying":
                         stats["jobs_retrying"] = int(stats["jobs_retrying"] or 0) + 1
+                    _emit_db_heartbeat("idle")
             except Exception:
                 logger.exception(
                     "Unhandled error in ingestion worker poll cycle",
@@ -115,6 +151,8 @@ def run_worker(
                 outcome = None
 
             now_after = time.monotonic()
+            if (now_after - last_db_heartbeat_at) >= db_heartbeat_interval:
+                _emit_db_heartbeat("stopping" if shutdown.is_set() else "idle")
             if (now_after - last_heartbeat_log_at) >= heartbeat_log_interval:
                 logger.info(
                     "Ingestion worker heartbeat",
@@ -129,6 +167,7 @@ def run_worker(
             if outcome is None:
                 shutdown.wait(app_settings.worker_poll_interval_seconds)
     finally:
+        _emit_db_heartbeat("stopped")
         engine.dispose()
         logger.info(
             "Stopped Nexus AI ingestion worker",

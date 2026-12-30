@@ -110,7 +110,12 @@ def main() -> int:
             debug=False,
             database_url=db_url,
             jwt_secret_key=jwt_secret,
-            cors_origins=["http://127.0.0.1:5173", "http://localhost:5173"],
+            cors_origins=[
+                "http://127.0.0.1:5173",
+                "http://localhost:5173",
+                "http://127.0.0.1:4173",
+                "http://localhost:4173",
+            ],
             cookie_secure=False,
             auth_rate_limit_enabled=True,
             auth_rate_limit_max_requests=200,

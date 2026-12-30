@@ -380,8 +380,8 @@ export function AskNexusPanel({
           <div className="flex h-full min-h-[220px] flex-col items-center justify-center rounded-xl border border-dashed border-slate-800 bg-slate-900/30 px-6 py-8 text-center">
             <p className="text-sm font-medium text-slate-200">Semantic chunk search</p>
             <p className="mt-1.5 max-w-sm text-xs text-slate-400">
-              Inspect the top matching excerpts from ready documents ordered by cosine similarity
-              without invoking chat generation.
+              Inspect the top matching excerpts from ready documents ranked by hybrid vector and
+              keyword search (RRF) without invoking chat generation.
             </p>
           </div>
         ) : lastSearch.error ? (

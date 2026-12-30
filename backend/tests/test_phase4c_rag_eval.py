@@ -443,7 +443,8 @@ def test_ops_reindex_dry_run_apply_active_skip_and_filters(tmp_path: Path) -> No
             assert applied.dry_run is False
             assert applied.jobs_enqueued == 1
             assert applied.skipped_active_job == 1
-            assert db.get(Document, d_stale.id).status == "pending"  # type: ignore[union-attr]
+            # Safe generation-based reindex keeps ready documents `ready` and searchable!
+            assert db.get(Document, d_stale.id).status == "ready"  # type: ignore[union-attr]
             assert db.get(Document, d_current.id).status == "ready"  # type: ignore[union-attr]
 
             reidx_job = db.scalar(
@@ -453,6 +454,7 @@ def test_ops_reindex_dry_run_apply_active_skip_and_filters(tmp_path: Path) -> No
                 )
             )
             assert reidx_job is not None and reidx_job.status == "queued"
+            assert reidx_job.target_generation == 2
 
             # Org 2 untouched; worker can claim the reindex job cleanly.
             assert db.get(Document, d_org2.id).status == "failed"  # type: ignore[union-attr]

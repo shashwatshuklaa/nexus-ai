@@ -272,10 +272,12 @@ test.describe.serial("Nexus AI E2E critical user journeys", () => {
             {
               id: "11111111-1111-4111-8111-111111111111",
               organization_id: "22222222-2222-4222-8222-222222222222",
+              uploaded_by_user_id: null,
               original_filename: "slow_ingest.txt",
               file_extension: "txt",
               mime_type: "text/plain",
               size_bytes: 120,
+              content_hash: "a".repeat(64),
               status: "processing",
               chunk_count: 0,
               embedding_model: null,
@@ -319,5 +321,32 @@ test.describe.serial("Nexus AI E2E critical user journeys", () => {
     });
     await expect(page.getByText("Live status updates")).toBeVisible();
     await expect.poll(() => pollCount).toBeGreaterThan(countWhenHidden);
+  });
+
+  test("emits security headers and production build CSP", async ({ page, request }) => {
+    const docResponse = await page.goto("/login");
+    expect(docResponse).not.toBeNull();
+    const headers = docResponse!.headers();
+    expect(headers["x-content-type-options"]).toBe("nosniff");
+    expect(headers["x-frame-options"]).toBe("DENY");
+    expect(headers["referrer-policy"]).toBe("strict-origin-when-cross-origin");
+
+    const apiResponse = await request.get("/api/v1/health/ready");
+    expect(apiResponse.status()).toBe(200);
+    const apiHeaders = apiResponse.headers();
+    expect(apiHeaders["x-content-type-options"]).toBe("nosniff");
+    expect(apiHeaders["x-frame-options"]).toBe("DENY");
+    expect(apiHeaders["cache-control"]).toBe("no-store");
+    expect(apiHeaders["x-request-id"]).toBeTruthy();
+
+    if (process.env.E2E_EXPECT_PROD_CSP === "1") {
+      const cspContent = await page
+        .locator('meta[http-equiv="Content-Security-Policy"]')
+        .getAttribute("content");
+      expect(cspContent).toBeTruthy();
+      expect(cspContent).toContain("default-src 'self'");
+      expect(cspContent).toContain("script-src 'self'");
+      expect(cspContent).toContain("object-src 'none'");
+    }
   });
 });

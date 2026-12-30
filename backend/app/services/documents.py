@@ -44,6 +44,7 @@ def to_job_summary(job: IngestionJob) -> IngestionJobSummaryResponse:
         id=job.id,
         document_id=job.document_id,
         job_type=job.job_type,  # type: ignore[arg-type]
+        target_generation=job.target_generation,
         status=job.status,  # type: ignore[arg-type]
         attempt_count=job.attempt_count,
         max_attempts=job.max_attempts,
@@ -68,6 +69,7 @@ def to_document_summary(document: Document) -> DocumentSummaryResponse:
         size_bytes=document.size_bytes,
         content_hash=document.content_hash,
         status=document.status,  # type: ignore[arg-type]
+        active_generation=document.active_generation,
         chunk_count=document.chunk_count,
         embedding_model=document.embedding_model,
         error_code=document.error_code,
@@ -144,6 +146,7 @@ def upload_document(
             content_hash=stored_file.content_hash,
             storage_key=stored_file.storage_key,
             status="pending",
+            active_generation=1,
             chunk_count=0,
             created_at=now,
             updated_at=now,
@@ -152,6 +155,7 @@ def upload_document(
             organization_id=organization_id,
             document_id=document_id,
             job_type="ingest",
+            target_generation=1,
             status="queued",
             attempt_count=0,
             max_attempts=settings.worker_max_attempts,
@@ -329,6 +333,7 @@ def retry_document_ingestion(
 
         now = _utcnow()
         document.status = "pending"
+        document.active_generation = 1
         document.chunk_count = 0
         document.embedding_model = None
         document.error_code = None
@@ -340,6 +345,7 @@ def retry_document_ingestion(
             organization_id=organization_id,
             document_id=document.id,
             job_type="ingest",
+            target_generation=1,
             status="queued",
             attempt_count=0,
             max_attempts=settings.worker_max_attempts,

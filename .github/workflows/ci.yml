@@ -1,0 +1,193 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (Ruff, SQLite, PostgreSQL/pgvector, Alembic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: nexus
+          POSTGRES_PASSWORD: ci_only_pg_password_not_for_prod
+          POSTGRES_DB: nexus_test
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexus -d nexus_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      NEXUS_TEST_DATABASE_URL: postgresql+psycopg://nexus:ci_only_pg_password_not_for_prod@127.0.0.1:5432/nexus_test
+      NEXUS_DATABASE_URL: postgresql+psycopg://nexus:ci_only_pg_password_not_for_prod@127.0.0.1:5432/nexus_test
+      NEXUS_JWT_SECRET_KEY: ci-only-ephemeral-jwt-secret-never-used-in-production-0123456789
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Sync backend dependencies
+        run: uv sync --frozen
+
+      - name: Ruff lint and format check
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Verify Alembic migrations and schema drift
+        run: |
+          uv run alembic upgrade head
+          uv run alembic check
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+
+      - name: Run backend tests (SQLite)
+        env:
+          NEXUS_TEST_DATABASE_URL: ""
+        run: uv run pytest -v
+
+      - name: Run backend tests (PostgreSQL + pgvector)
+        run: uv run pytest -v
+
+  frontend:
+    name: Frontend (Typecheck incl. Tests, Unit Tests, Build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript check (app, node, and tests)
+        run: npm run typecheck
+
+      - name: Run frontend unit tests
+        run: npm test
+
+      - name: Build production bundle
+        run: npm run build
+
+  e2e:
+    name: E2E (Playwright against Vite Preview production build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [backend, frontend]
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: nexus
+          POSTGRES_PASSWORD: ci_e2e_pg_password_not_for_prod
+          POSTGRES_DB: nexus_e2e
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U nexus -d nexus_e2e"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install backend and frontend dependencies
+        run: |
+          (cd backend && uv sync --frozen)
+          (cd frontend && npm ci)
+          (cd frontend && npx playwright install --with-deps chromium)
+
+      - name: Build production frontend
+        working-directory: frontend
+        run: npm run build
+
+      - name: Run Playwright E2E against disposable backend + worker + vite preview
+        env:
+          NEXUS_E2E_DATABASE_URL: postgresql+psycopg://nexus:ci_e2e_pg_password_not_for_prod@127.0.0.1:5432/nexus_e2e
+          E2E_BASE_URL: http://127.0.0.1:4173
+          E2E_EXPECT_PROD_CSP: "1"
+        run: |
+          backend/.venv/bin/python -m evals.e2e_server > /tmp/nexus_e2e_backend.log 2>&1 &
+          BACKEND_PID=$!
+          (cd frontend && npm run preview -- --host 127.0.0.1 --port 4173 --strictPort) > /tmp/nexus_e2e_preview.log 2>&1 &
+          PREVIEW_PID=$!
+          trap 'kill $BACKEND_PID $PREVIEW_PID 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 40); do
+            if curl -sf http://127.0.0.1:8000/api/v1/health/ready > /dev/null && \
+               curl -sf http://127.0.0.1:4173/ > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf http://127.0.0.1:8000/api/v1/health/ready
+          (cd frontend && npm run test:e2e)
+
+      - name: Upload Playwright artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-failure-artifacts
+          path: |
+            frontend/test-results
+            /tmp/nexus_e2e_backend.log
+            /tmp/nexus_e2e_preview.log
+          retention-days: 7

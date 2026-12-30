@@ -7,7 +7,12 @@ from typing import Literal
 from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
-from app.api.deps import check_user_rate_limit, get_app_settings, require_org_permission
+from app.api.deps import (
+    check_user_rate_limit,
+    get_app_settings,
+    get_current_user,
+    require_org_permission,
+)
 from app.core.config import Settings
 from app.core.permissions import Permission
 from app.db.session import get_db
@@ -54,22 +59,21 @@ def _iter_upload_chunks(upload_file: UploadFile) -> Iterator[bytes]:
 def upload_org_document(
     organization_id: uuid.UUID,
     file: UploadFile = File(...),
-    membership: OrganizationMembership = Depends(
+    current_user: User = Depends(get_current_user),
+    _membership: OrganizationMembership = Depends(
         require_org_permission(Permission.KNOWLEDGE_WRITE)
     ),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_app_settings),
     storage: LocalDocumentStorage = Depends(get_document_storage),
 ) -> DocumentUploadResponse:
-    # Load uploader record bound to the verified membership.
-    uploader = db.get(User, membership.user_id)
     try:
         return upload_document(
             db,
             storage=storage,
             settings=settings,
             organization_id=organization_id,
-            uploader=uploader,  # type: ignore[arg-type]
+            uploader=current_user,
             filename=file.filename,
             content_type=file.content_type,
             chunks=_iter_upload_chunks(file),

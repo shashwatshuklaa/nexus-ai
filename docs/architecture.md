@@ -1,6 +1,6 @@
 # Nexus AI — Architecture & Security Notes
 
-This document describes the complete **Milestones 1–4** architecture for **Nexus AI** (through Phase 4D).
+This document describes the complete **Milestones 1–4** and **Milestone 5A** architecture for **Nexus AI**.
 
 ## System Overview & Data Flow
 
@@ -21,19 +21,20 @@ FastAPI Backend (:8000)
   ├── Rate Limiter: Bounded LRU single-process sliding window (HMAC-hashed email, trusted proxies)
   ├── Auth/RBAC: Argon2id + PyJWT HS256 (iss/aud) + SHA-256 refresh/invitation digests
   ├── Documents API: Streaming validation, SHA-256 dedupe, atomic UUID file writes (0700/0600, O_NOFOLLOW)
-  ├── RAG API: Hybrid pgvector HNSW (iterative_scan) + GIN FTS (RRF) + Ollama /api/embed & /api/chat
-  └── Health API: /health, /health/ready (prod-safe DB probe), /health/db|ollama|metrics (dev/test only)
+  ├── RAG API: Hybrid pgvector HNSW (version-guarded iterative_scan) + GIN FTS (RRF) + bounded Ollama concurrency
+  └── Health API: /health, /health/ready (prod-safe DB probe), /organizations/{id}/ops/health (admin-only), /health/db|ollama|metrics (dev/test only)
         │
         ├── Local Filesystem Storage (NEXUS_DOCUMENT_STORAGE_DIR/<org_uuid>/<doc_uuid>.<ext>)
         ├── Standalone Worker (python -m app.worker)
-        │     ├── SELECT ... FOR UPDATE SKIP LOCKED + lease renewal heartbeat
+        │     ├── Persisted worker_heartbeats (starting/idle/busy/stopping/stopped)
+        │     ├── SELECT ... FOR UPDATE SKIP LOCKED + background lease-renewal thread (extraction + embedding)
         │     ├── Subprocess-isolated PDF/DOCX extraction (CPU, wall-clock & RLIMIT_AS memory caps)
-        │     ├── Deterministic paragraph-aware chunking
+        │     ├── Deterministic paragraph-aware chunking + generation-based non-destructive reindex
         │     └── Bounded batched Ollama /api/embed (nomic-embed-text + search_document: prefix)
-        └── PostgreSQL 16 (pgvector/pgvector:pg16, Alembic 0001–0006)
+        └── PostgreSQL 16 (pgvector/pgvector:pg16, Alembic 0001–0007)
 ```
 
-## Database Schema & Migrations (`0001`–`0006`)
+## Database Schema & Migrations (`0001`–`0007`)
 
 - `0001_initial_auth_tenancy`: `organizations`, `users`, `organization_memberships`, `refresh_tokens`.
 - `0002_organization_invitations`: `organization_invitations` (single-use hashed consent flow).
@@ -41,6 +42,7 @@ FastAPI Backend (:8000)
 - `0004_documents_pgvector`: `vector` extension, `documents`, `document_chunks` (`VECTOR(768)` + HNSW `vector_cosine_ops` index), `ingestion_jobs`.
 - `0005_phase4a_integrity`: composite unique constraint `uq_documents_id_organization`, composite tenant FKs on `document_chunks` & `ingestion_jobs`, and partial unique index `uq_ingestion_jobs_one_active_per_document` (`status IN ('queued', 'running')`).
 - `0006_rag_hybrid_fts`: PostgreSQL-only GIN expression indexes `ix_document_chunks_fts_simple` (with `translate(..., '-_/:.', '     ')` to prevent negative-integer lexemes for hyphenated codes) and `ix_document_chunks_fts_english`. Managed in migration + excluded in `alembic/env.py` `_include_object` so SQLite metadata remains portable.
+- `0007_m5a_reindex_gen_heartbeats`: adds `documents.active_generation`, `document_chunks.generation` (replaces unique constraint with `(document_id, generation, chunk_index)` + `ix_document_chunks_org_doc_generation`), `ingestion_jobs.target_generation`, and `worker_heartbeats` table.
 
 ### Global Lock Order
 
@@ -69,16 +71,18 @@ Document → IngestionJob → DocumentChunk
 1. **Upload API (`POST /api/v1/organizations/{id}/documents`):** streams up to `NEXUS_DOCUMENT_MAX_UPLOAD_BYTES` while computing SHA-256, checks extension + MIME + magic/ZIP/UTF-8 structure + DOCX uncompressed limits, checks per-org duplicate hash, writes atomically (`0700`/`0600`, `O_NOFOLLOW`, temp file + `os.replace`), creates `Document` + `IngestionJob` transactionally, and removes the file if DB commit fails. Returns `202 Accepted`.
 2. **Worker (`python -m app.worker`):** single-worker poll loop claiming queued jobs via `Document → IngestionJob` lock order (`FOR UPDATE SKIP LOCKED` + conditional `UPDATE`). No DB locks are held during file reads, parsing, chunking, or Ollama calls.
 3. **Isolated Parsing (`extraction.py`):** PDF (`pypdf.apply_configuration` + `get_contents().get_data()` stream limits), DOCX (`python-docx` after ZIP checks), TXT/MD (strict UTF-8, NUL rejected) execute inside a bounded subprocess with CPU, wall-clock, and Linux `RLIMIT_AS` memory caps. Image-only/blank PDFs fail permanently with `no_extractable_text`.
-4. **Retries & Leases:** periodic stale-lease recovery re-queues expired `running` jobs (clearing partial chunks) up to `worker_max_attempts`; lease heartbeats extend active jobs during long embedding batches; transient Ollama failures retry with bounded exponential backoff. Deletion during processing is safely detected before chunk commit.
-5. **Reindexing:** `python -m app.ops reindex [--only-stale-model] [--organization-id UUID] [--apply]` queues `job_type='reindex'` jobs safely respecting `uq_ingestion_jobs_one_active_per_document`.
+4. **Retries, Leases & Extraction Heartbeat:** a background `_JobLeaseHeartbeat` thread renews job leases and worker heartbeats continuously during subprocess extraction and embedding batches (aborting extraction immediately if the lease is lost). Periodic stale-lease recovery re-queues expired `running` jobs up to `worker_max_attempts`, clearing **only** staged non-active chunks so live `ready` documents are never disrupted. Minimum `worker_lease_seconds` is enforced at `30s`.
+5. **Safe Generation-Based Reindexing (M5A):** `python -m app.ops reindex [--only-stale-model] [--organization-id UUID] [--apply]` keeps `ready` documents in `status='ready'` and searchable under `active_generation` while staging new chunks under `target_generation = max(active_generation, max_chunk_gen) + 1`. Before activation, `_validate_generation_payload()` verifies non-empty chunks, count parity, contiguous indices, and finite embedding dimensions. Activation flushes staged rows, flips `documents.active_generation` + metadata, deletes obsolete generations, and marks the job `succeeded` inside **one atomic transaction** (MVCC keeps readers on the prior generation until `COMMIT`). Any failure or stale recovery removes only `target_generation`. Orphaned non-active generations can be inspected/pruned via `python -m app.ops cleanup-generations [--apply]`.
+6. **Persisted Worker Heartbeats & Admin Ops Health (M5A):** `app.worker` persists liveness state (`starting`, `idle`, `busy`, `stopping`, `stopped`) into `worker_heartbeats` every `NEXUS_WORKER_HEARTBEAT_INTERVAL_SECONDS` (`15s`). `GET /api/v1/organizations/{id}/ops/health` (requires `org:update`, admin-only) exposes worker status (`healthy`/`degraded`/`missing`) using opaque SHA-256 `worker_ref` hashes (no hostnames/PIDs) plus strictly org-scoped document/job queue counts. Multiple concurrent workers are represented independently by `worker_id` primary key.
 
 ## Hybrid RAG Retrieval, Grounding & Evaluation (Phase 4C)
 
 - **Embeddings:** `nomic-embed-text` (768d) using asymmetric task prefixes `search_document: ` (ingestion, NOT stored in `DocumentChunk.content`) and `search_query: ` (query time).
 - **Hybrid RRF Search (`rag.py`):**
-  - Dense branch: single-column `ORDER BY embedding <=> :qvec ASC` inside `SET LOCAL hnsw.iterative_scan = relaxed_order` so PostgreSQL uses `ix_document_chunks_embedding_hnsw` directly (`0.29 ms` vs `11.66 ms` at 10k skewed chunks).
+  - Dense branch: single-column `ORDER BY embedding <=> :qvec ASC`. Checks `pg_extension.extversion` once per engine (cached via `WeakKeyDictionary`) and applies `SET LOCAL hnsw.iterative_scan = relaxed_order` **only** on pgvector `>= 0.8.0`, falling back safely to standard HNSW search on older versions (`0.29 ms` vs `11.66 ms` at 10k skewed chunks on 0.8+).
   - Lexical branch: OR-based parameterized `to_tsquery` (stopwords stripped, max 16 tokens) over `simple` (`translate('-_/:.', '     ')` + adjacent `<->` phrases) and `english` GIN indexes (`2.03 ms` at 10k chunks).
-  - Both branches enforce `organization_id`, `Document.status = 'ready'`, and `embedding_model`. Fused via Reciprocal Rank Fusion (`rrf_k = 60`).
+  - Both branches enforce `organization_id`, `Document.status = 'ready'`, **`DocumentChunk.generation == Document.active_generation`**, and `embedding_model`. Fused via Reciprocal Rank Fusion (`rrf_k = 60`).
+- **Bounded Ollama Concurrency (M5A):** app-scoped `BoundedConcurrencyLimiter` semaphores (`NEXUS_OLLAMA_MAX_CONCURRENT_EMBED_REQUESTS`, `NEXUS_OLLAMA_MAX_CONCURRENT_CHAT_REQUESTS`, acquire timeout `5s`) guard blocking `/api/embed` and `/api/chat` requests, always releasing slots in `finally` on completion, timeout, or exception, and returning `503 ollama_overloaded` with `Retry-After: 2`.
 - **Gating & Citations:** Genuine cosine similarity (`1 - distance`) gates `/ask` via `NEXUS_RAG_MIN_SIMILARITY` (`0.55` default). Context uses `NEXUS_RAG_TOP_K_DEFAULT = 3`, XML-escaped `<reference_documents>` tags, sentence/word-aware entity-safe truncation, fake `[C99]` → `(C99)` neutralization, and strict allowlist validation rejecting missing, bracketed fake, or unbracketed contextual fake (`Source C99`, `Document C2`, `Chunk C5`) citations.
 - **Measured `v1.1.0` Eval Results (`16` docs incl. hard distractors, `34` queries):**
   - Retrieval: `R@1` `0.792 → 0.917`, `R@3`/`R@5` `0.958 → 1.000`, `MRR` `0.868 → 0.958`, `Keyword MRR` `0.64 → 0.92`, `PDF MRR` `0.79 → 1.00`, cross-tenant leaks `0`.
@@ -93,10 +97,17 @@ Document → IngestionJob → DocumentChunk
 - **Worker Heartbeat:** structured heartbeat log every `60s` reporting `uptime_seconds`, `jobs_processed`, `jobs_succeeded`, `jobs_failed`, `jobs_retrying`, and `last_job_outcome`.
 - **Visibility-Aware Polling (`KnowledgeWorkspace.tsx`):** `shouldScheduleDocumentPoll` pauses document status polling immediately on `visibilitychange` (`hidden`) and performs a single silent refresh upon returning `visible`, preserving `AbortController` cancellation and `createStaleGuard()` org-switch protections.
 
+## Backup, Encryption, Retention & Deployment (M5A)
+
+- **Streaming Paired Backups (`app.backup`):** `_archive_uploads` streams files directly from `O_NOFOLLOW` file descriptors via `tarfile.addfile(TarInfo, handle)` (bounded 16 KB buffer memory). Unencrypted bundles use `format_version = 1`; optional local `gpg` (symmetric AES-256 via `--passphrase-fd 0` stdin pipe or recipient key) or `age` encrypted bundles use `format_version = 2` with ciphertext SHA-256 checksums and immediate removal of plaintext staging files.
+- **Safe Retention (`prune`):** dry-run by default; validates canonical `nexus-backup-<timestamp>[-label]` directories with `manifest.json` (never symlinks) and always protects at least `keep_last >= 1` newest bundles. No automated scheduler or external paid storage.
+- **Single-Host Production Stack:** `docker-compose.prod.yml` runs `postgres`, one-shot `migrate`, non-root `backend` (`--workers 1`), non-root `worker`, unprivileged `frontend` (`nginxinc/nginx-unprivileged`), and `caddy` (`deploy/Caddyfile.example` for free Let's Encrypt TLS). All containers use `no-new-privileges`, dropped capabilities, and read-only filesystems where feasible (`tmpfs` for `/tmp`). Host-local Ollama is reached via `NEXUS_OLLAMA_BASE_URL` (no models bundled in images).
+
 ## Security Boundaries & Deferred Risks
 
 - **Indirect prompt injection:** prompt instructions + XML escaping + citation neutralization are defense-in-depth only; small local models remain vulnerable to cleverly phrased embedded instructions.
-- **Single-process rate limits & metrics:** not shared across multiple API workers without a reverse proxy / Redis.
+- **Single-process rate limits & metrics:** in-memory only; not shared across multiple API workers (run `--workers 1` or use reverse-proxy / Redis limits if scaling horizontally).
 - **JWT logout gap:** short-lived (`15m`) access tokens remain valid until expiry after logout.
-- **Static build headers:** production servers serving `frontend/dist/` must emit HTTP `X-Frame-Options: DENY` / CSP `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Strict-Transport-Security`.
+- **Static build headers:** production servers serving `frontend/dist/` must emit HTTP `X-Frame-Options: DENY` / CSP `frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, and `Strict-Transport-Security` (configured in `deploy/Caddyfile.example`, `deploy/nginx.conf.example`, and `frontend/nginx.conf`).
 - **Evaluation limits:** lexical numeric/code overlap proxy is not semantic entailment; no paid LLM-as-a-judge or neural cross-encoder reranker is used under the ₹0 constraint.
+- **Deferred beyond M5A:** chunk preview & download endpoints, hybrid-aware sufficiency gating, SSE streaming, persistent conversations & app shell, immutable audit logs, SMTP/Mailpit email verification & production invite delivery, org/member UI gaps, tags/collections/bulk upload, modal focus traps, document versioning, OCR, and PostgreSQL RLS.

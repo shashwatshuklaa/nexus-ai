@@ -3,12 +3,15 @@
 import html
 import logging
 import re
+import threading
 import time
 import uuid
+import weakref
 from collections.abc import Sequence
 
 from fastapi import status
-from sqlalchemy import and_, func, literal, or_, select, text
+from sqlalchemy import Engine, and_, func, literal, or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -32,6 +35,73 @@ _FTS_TRANSLATE_FROM = "-_/:."
 _FTS_TRANSLATE_TO = "     "
 _FTS_MAX_QUERY_TOKENS = 16
 _HYBRID_MIN_CANDIDATES = 20
+_HNSW_ITERATIVE_SCAN_MIN_VERSION = (0, 8, 0)
+_pgvector_iterative_scan_cache: weakref.WeakKeyDictionary[Engine, bool] = (
+    weakref.WeakKeyDictionary()
+)
+_pgvector_cache_lock = threading.Lock()
+_VERSION_NUM_RE = re.compile(r"^\d+")
+
+
+def parse_pgvector_version(raw_version: str | None) -> tuple[int, ...] | None:
+    """Parse a PostgreSQL `extversion` string (e.g. `'0.8.0'`, `'0.7.4-rc1'`) safely."""
+    if not raw_version or not isinstance(raw_version, str):
+        return None
+    parts: list[int] = []
+    for segment in raw_version.strip().split("."):
+        match = _VERSION_NUM_RE.match(segment)
+        if not match:
+            break
+        parts.append(int(match.group(0)))
+    if not parts:
+        return None
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+
+def clear_pgvector_capability_cache() -> None:
+    """Clear cached per-engine pgvector capability probes (intended for tests)."""
+    with _pgvector_cache_lock:
+        _pgvector_iterative_scan_cache.clear()
+
+
+def supports_hnsw_iterative_scan(db: Session) -> bool:
+    """Return True iff the connected PostgreSQL pgvector extension supports iterative scans."""
+    bind = db.get_bind()
+    if bind.dialect.name != "postgresql":
+        return False
+    engine = bind if isinstance(bind, Engine) else bind.engine
+    with _pgvector_cache_lock:
+        cached = _pgvector_iterative_scan_cache.get(engine)
+    if cached is not None:
+        return cached
+
+    supported = False
+    raw_version: str | None = None
+    try:
+        # Query on an independent connection so a missing/older extension never aborts
+        # the caller's active transaction.
+        with engine.connect() as conn:
+            raw_version = conn.execute(
+                text("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+            ).scalar_one_or_none()
+        parsed = parse_pgvector_version(raw_version)
+        supported = parsed is not None and parsed >= _HNSW_ITERATIVE_SCAN_MIN_VERSION
+    except SQLAlchemyError:
+        supported = False
+
+    with _pgvector_cache_lock:
+        _pgvector_iterative_scan_cache[engine] = supported
+
+    if not supported:
+        logger.info(
+            "pgvector hnsw.iterative_scan not enabled; using standard HNSW scan fallback",
+            extra={"pgvector_version": raw_version or "unknown"},
+        )
+    return supported
+
+
 _LEX_STOPWORDS = frozenset(
     {
         "a",
@@ -453,6 +523,7 @@ def retrieve_relevant_chunks(
         DocumentChunk.organization_id == organization_id,
         Document.organization_id == organization_id,
         Document.status == "ready",
+        DocumentChunk.generation == Document.active_generation,
         DocumentChunk.embedding_model == settings.ollama_embed_model,
     )
     use_hybrid = settings.rag_hybrid_enabled
@@ -460,9 +531,10 @@ def retrieve_relevant_chunks(
         max(effective_top_k * 3, _HYBRID_MIN_CANDIDATES) if use_hybrid else effective_top_k
     )
 
-    # Set pgvector iterative scan inside the read transaction so small tenants in a shared
-    # table retain high HNSW recall without disabling the vector index.
-    db.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
+    # Probe pgvector version before applying `hnsw.iterative_scan` (requires >= 0.8.0)
+    # so older PostgreSQL deployments fall back safely to standard HNSW search.
+    if supports_hnsw_iterative_scan(db):
+        db.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
 
     dense_stmt = (
         select(
